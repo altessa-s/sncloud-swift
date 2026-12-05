@@ -254,3 +254,12 @@ func readsOccurrences() async throws {
         ),
     ])
 }
+
+@Test("A date outside the signed millisecond range fails before the task is sent")
+func unrepresentableTaskDate() async throws {
+    let script = ScriptedTransport([])
+    let (_, session, _) = loggedInClient(script)
+    let task = SNTask(id: "sample", title: "sample", due: Date(timeIntervalSince1970: Double(Int64.max) / 1000))
+    await #expect(throws: SNError.self) { _ = try await SNTaskClient(session: session).update(task) }
+    #expect(script.calls.isEmpty)
+}

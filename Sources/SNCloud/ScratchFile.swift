@@ -37,17 +37,7 @@ enum ScratchFile {
         defer { if !finished { try? FileManager.default.removeItem(at: url) } }
         let output = try FileHandle(forWritingTo: url)
         defer { try? output.close() }
-        let input = try FileHandle(forReadingFrom: source)
-        defer { try? input.close() }
-        try input.seek(toOffset: UInt64(offset))
-        var remaining = length
-        while remaining > 0 {
-            guard let chunk = try input.read(upToCount: Int(min(remaining, 1024 * 1024))), !chunk.isEmpty else {
-                throw SNError.malformedResponse("the file ended before its declared size")
-            }
-            try output.write(contentsOf: chunk)
-            remaining -= Int64(chunk.count)
-        }
+        try output.writeSlice(of: source, offset: offset, length: length)
         finished = true
         return url
     }
@@ -65,5 +55,22 @@ enum ScratchFile {
             try? manager.removeItem(at: file)
         }
         return url
+    }
+}
+
+extension FileHandle {
+    /// A short source would change the bytes promised in the upload request.
+    func writeSlice(of source: URL, offset: Int64, length: Int64) throws {
+        let input = try FileHandle(forReadingFrom: source)
+        defer { try? input.close() }
+        try input.seek(toOffset: UInt64(offset))
+        var remaining = length
+        while remaining > 0 {
+            guard let chunk = try input.read(upToCount: Int(min(remaining, Int64(Digests.sliceSize)))), !chunk.isEmpty else {
+                throw SNError.malformedResponse("the file ended before its declared size")
+            }
+            try write(contentsOf: chunk)
+            remaining -= Int64(chunk.count)
+        }
     }
 }

@@ -35,10 +35,7 @@ public actor SNDigestClient {
 
     /// Every digest group of the account.
     public func groups() async throws -> [SNDigestGroup] {
-        try await pages(SNPath.digestGroups, query: { Query(page: $0, size: Self.pageSize) }, as: Marked<SNDigestGroup>.self)
-            .uniqued(by: \.value.id)
-            .filter { !$0.deleted }
-            .map(\.value)
+        try await groups(generation: session.loginGeneration())
     }
 
     /// Make a group, and answer with its identifier.
@@ -53,7 +50,7 @@ public actor SNDigestClient {
         uniqueIdentifier: String = SNDigestClient.newIdentifier(),
         md5Hash: String? = nil
     ) async throws -> SNDigestID {
-        let stamp = now().milliseconds
+        let stamp = try now().milliseconds
         return try await call(
             SNPath.digestGroupAdd,
             body: NewGroup(
@@ -76,9 +73,10 @@ public actor SNDigestClient {
     /// update does not carry, so the group is looked up first unless `md5Hash`
     /// is given; one that is not listed is `notFound`.
     public func updateGroup(_ id: SNDigestID, name: String, description: String? = nil, md5Hash: String? = nil) async throws {
+        let generation = await session.loginGeneration()
         var fingerprint = md5Hash
         if fingerprint == nil {
-            guard let current = try await groups().first(where: { $0.id == id }) else { throw SNError.notFound(code: "E0339") }
+            guard let current = try await groups(generation: generation).first(where: { $0.id == id }) else { throw SNError.notFound(code: "E0339") }
             fingerprint = DigestFingerprint.group(uniqueIdentifier: current.uniqueIdentifier, name: name)
         }
         try await call(
@@ -91,7 +89,8 @@ public actor SNDigestClient {
                 md5Hash: fingerprint ?? "",
                 lastModifiedTime: now().milliseconds
             ),
-            changes: true
+            changes: true,
+            generation: generation
         )
     }
 
@@ -108,17 +107,14 @@ public actor SNDigestClient {
         try await pages(
             SNPath.digests, query: { Query(page: $0, size: Self.pageSize, parentUniqueIdentifier: group) }, as: Marked<SNDigest>.self
         )
-        .uniqued(by: \.value.id)
-        .filter { !$0.deleted }
-        .map(\.value)
+        .liveValues()
     }
 
     /// The digests with these identifiers; the deleted and the unknown ones are
     /// left out.
     public func digests(_ ids: [SNDigestID]) async throws -> [SNDigest] {
         guard !ids.isEmpty else { return [] }
-        return try await call(SNPath.digestsByID, body: ByIDs(ids: ids), changes: false, as: DigestList.self)
-            .summaryDOList ?? []
+        return try await digests(ids, generation: session.loginGeneration())
     }
 
     /// The fingerprints of the digests in `group`, or of all of them: what a
@@ -165,7 +161,7 @@ public actor SNDigestClient {
             comment: draft.comment,
             handwritingName: draft.handwriting?.name
         ))
-        let stamp = now().milliseconds
+        let stamp = try now().milliseconds
         return try await call(
             SNPath.digestAdd,
             body: DigestBody(draft: draft, id: nil, md5Hash: fingerprint, creationTime: stamp, lastModifiedTime: stamp),
@@ -190,58 +186,14 @@ public actor SNDigestClient {
     /// same moment cannot be kept out — the service has no conditional write.
     public func update(_ id: SNDigestID, with draft: SNDigestDraft) async throws {
         try Self.check(draft)
-        try await exclusively(id) { try await self.write(id, with: draft) }
-    }
-
-    private func write(_ id: SNDigestID, with draft: SNDigestDraft) async throws {
-        var draft = draft
-        var fingerprint = draft.md5Hash
-        let hashed = draft.content != nil || draft.groupIdentifier != nil || draft.sourceType != nil
-            || draft.sourcePath != nil || draft.metadata != nil || draft.comment != nil || draft.author != nil
-            || draft.handwriting != nil
-        if hashed, fingerprint == nil || draft.author != nil {
-            guard let current = try await digests([id]).first else { throw SNError.notFound(code: "E0340") }
-            if let author = draft.author {
-                draft.metadata = try DigestFingerprint.metadata(draft.metadata ?? current.metadata, uniqueIdentifier: nil, author: author)
-            }
-            if fingerprint == nil {
-                fingerprint = DigestFingerprint.digest(.init(
-                    content: draft.content ?? current.content,
-                    group: draft.groupIdentifier ?? current.groupIdentifier,
-                    sourceType: draft.sourceType ?? current.sourceType,
-                    sourcePath: draft.sourcePath ?? current.sourcePath,
-                    metadata: draft.metadata ?? current.metadata,
-                    comment: draft.comment ?? current.comment,
-                    handwritingName: draft.handwriting?.name ?? current.handwritingName
-                ))
-            }
-        }
-        try await call(
-            SNPath.digestUpdate,
-            method: "PUT",
-            body: DigestBody(draft: draft, id: id, md5Hash: fingerprint, creationTime: nil, lastModifiedTime: now().milliseconds),
-            changes: true
-        )
+        let generation = await session.loginGeneration()
+        try await exclusively(id) { try await self.write(id, with: draft, generation: generation) }
     }
 
     /// Mark a digest deleted. Not while a write to it from this session runs.
     public func delete(_ id: SNDigestID) async throws {
         try await exclusively(id) {
             try await self.call(SNPath.digestDelete, method: "DELETE", body: ByID(id: id), changes: true)
-        }
-    }
-
-    /// `body`, with the digest claimed on the session for its length.
-    private func exclusively(_ id: SNDigestID, _ body: @Sendable () async throws -> Void) async throws {
-        guard await session.claimDigestWrite(id.rawValue) else {
-            throw SNError.rejected(code: Self.busy, message: "another write to digest \(id) is running on this session")
-        }
-        do {
-            try await body()
-            await session.releaseDigestWrite(id.rawValue)
-        } catch {
-            await session.releaseDigestWrite(id.rawValue)
-            throw error
         }
     }
 
@@ -319,11 +271,70 @@ public actor SNDigestClient {
         try await call(SNPath.digestTagDelete, method: "DELETE", body: ByID(id: id), changes: true)
     }
 
-    // MARK: - Inside
-
     /// A new `uniqueIdentifier` in the tablet's form: 32 lowercase hex digits.
     public static func newIdentifier() -> String {
         UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+    }
+}
+
+// MARK: - Inside
+
+extension SNDigestClient {
+    private func groups(generation: Int) async throws -> [SNDigestGroup] {
+        try await pages(
+            SNPath.digestGroups, generation: generation, query: { Query(page: $0, size: Self.pageSize) }, as: Marked<SNDigestGroup>.self
+        ).liveValues()
+    }
+
+    private func digests(_ ids: [SNDigestID], generation: Int) async throws -> [SNDigest] {
+        try await call(SNPath.digestsByID, body: ByIDs(ids: ids), changes: false, generation: generation, as: DigestList.self)
+            .summaryDOList ?? []
+    }
+
+    private func write(_ id: SNDigestID, with draft: SNDigestDraft, generation: Int) async throws {
+        var draft = draft
+        var fingerprint = draft.md5Hash
+        let hashed = draft.content != nil || draft.groupIdentifier != nil || draft.sourceType != nil
+            || draft.sourcePath != nil || draft.metadata != nil || draft.comment != nil || draft.author != nil
+            || draft.handwriting != nil
+        if hashed, fingerprint == nil || draft.author != nil {
+            guard let current = try await digests([id], generation: generation).first else { throw SNError.notFound(code: "E0340") }
+            if let author = draft.author {
+                draft.metadata = try DigestFingerprint.metadata(draft.metadata ?? current.metadata, uniqueIdentifier: nil, author: author)
+            }
+            if fingerprint == nil {
+                fingerprint = DigestFingerprint.digest(.init(
+                    content: draft.content ?? current.content,
+                    group: draft.groupIdentifier ?? current.groupIdentifier,
+                    sourceType: draft.sourceType ?? current.sourceType,
+                    sourcePath: draft.sourcePath ?? current.sourcePath,
+                    metadata: draft.metadata ?? current.metadata,
+                    comment: draft.comment ?? current.comment,
+                    handwritingName: draft.handwriting?.name ?? current.handwritingName
+                ))
+            }
+        }
+        try await call(
+            SNPath.digestUpdate,
+            method: "PUT",
+            body: DigestBody(draft: draft, id: id, md5Hash: fingerprint, creationTime: nil, lastModifiedTime: now().milliseconds),
+            changes: true,
+            generation: generation
+        )
+    }
+
+    /// `body`, with the digest claimed on the session for its length.
+    private func exclusively(_ id: SNDigestID, _ body: @Sendable () async throws -> Void) async throws {
+        guard await session.claimDigestWrite(id.rawValue) else {
+            throw SNError.rejected(code: Self.busy, message: "another write to digest \(id) is running on this session")
+        }
+        do {
+            try await body()
+            await session.releaseDigestWrite(id.rawValue)
+        } catch {
+            await session.releaseDigestWrite(id.rawValue)
+            throw error
+        }
     }
 
     /// A tag with a comma in it would come back as two: the service keeps a
@@ -338,10 +349,11 @@ public actor SNDigestClient {
     /// count is reached or a page comes back empty.
     private func pages<Item: Decodable & Sendable>(
         _ path: String,
+        generation fixed: Int? = nil,
         query: (_ page: Int) -> Query,
         as item: Item.Type
     ) async throws -> [Item] {
-        let generation = await session.loginGeneration()
+        let generation = if let fixed { fixed } else { await session.loginGeneration() }
         var items: [Item] = []
         for page in 1...Self.pageLimit {
             let answer = try await call(path, body: query(page), changes: false, generation: generation, as: Page<Item>.self)
@@ -370,8 +382,14 @@ public actor SNDigestClient {
         )
     }
 
-    private func call(_ path: String, method: String = "POST", body: some Encodable & Sendable, changes: Bool) async throws {
-        _ = try await call(path, method: method, body: body, changes: changes, as: SNChannel.Nothing.self)
+    private func call(
+        _ path: String,
+        method: String = "POST",
+        body: some Encodable & Sendable,
+        changes: Bool,
+        generation: Int? = nil
+    ) async throws {
+        _ = try await call(path, method: method, body: body, changes: changes, generation: generation, as: SNChannel.Nothing.self)
     }
 }
 

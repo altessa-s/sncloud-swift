@@ -58,9 +58,7 @@ public actor SNTaskClient {
             )
             return (page.scheduleTaskGroup ?? [], page.pageToken)
         }
-        .uniqued(by: \.value.id)
-        .filter { !$0.deleted }
-        .map(\.value)
+        .liveValues()
     }
 
     /// The list with identifier `id`. The service answers an unknown one with
@@ -129,9 +127,7 @@ public actor SNTaskClient {
             )
             return (page.scheduleTask ?? [], page.nextPageToken)
         }
-        .uniqued(by: \.value.id)
-        .filter { !$0.deleted }
-        .map(\.value)
+        .liveValues()
     }
 
     /// The tasks of the list with identifier `list`.

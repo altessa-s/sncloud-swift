@@ -81,7 +81,17 @@ enum WireEcho: Codable, Sendable, Equatable {
 
 extension Date {
     /// Milliseconds since the epoch, the service's one unit of time.
-    var milliseconds: Int64 { Int64((timeIntervalSince1970 * 1000).rounded()) }
+    var milliseconds: Int64 {
+        get throws { try wireMilliseconds(rounded: .toNearestOrAwayFromZero) }
+    }
+
+    func wireMilliseconds(rounded rule: FloatingPointRoundingRule) throws -> Int64 {
+        // A Date can exceed the wire range, including after a round trip through Double.
+        guard let value = Int64(exactly: (timeIntervalSince1970 * 1000).rounded(rule)) else {
+            throw SNError.malformedResponse("date is outside the millisecond timestamp range")
+        }
+        return value
+    }
 }
 
 extension KeyedDecodingContainer {
@@ -162,5 +172,18 @@ struct Marked<Value: Decodable & Sendable>: Decodable, Sendable {
     init(from decoder: any Decoder) throws {
         value = try Value(from: decoder)
         deleted = try decoder.container(keyedBy: Keys.self).flag(.isDeleted) ?? false
+    }
+}
+
+extension Array {
+    /// A later tombstone hides an earlier row, so claim each ID before checking deletion.
+    func liveValues<Value: Identifiable>() -> [Value] where Element == Marked<Value> {
+        var seen: Set<Value.ID> = []
+        var live: [Value] = []
+        for row in reversed() where seen.insert(row.value.id).inserted && !row.deleted {
+            live.append(row.value)
+        }
+        live.reverse()
+        return live
     }
 }

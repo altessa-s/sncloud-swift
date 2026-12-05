@@ -283,3 +283,20 @@ func uploadsInParts() async throws {
     #expect(query.allSatisfy { $0.contains { $0.name == "s" } }, "the signature was dropped from the part URL")
     #expect(transport.calls.last?.jsonBody["innerName"] as? String == "big.bin")
 }
+
+@Test("Deleting the XSRF cookie forces a new handshake", arguments: ["", "removed"])
+func deletedXSRFCookie(_ value: String) async throws {
+    let url = URL.constant("https://viewer.supernote.com/api/file")
+    let transport = ScriptedTransport([], xsrf: ["renewed"])
+    let (client, _, _) = loggedInClient(transport)
+    let channel = await client.channel
+    let browser = channel.browser
+    let epoch = await browser.epoch
+    await browser.absorb(.fake(for: url, headers: ["Set-Cookie": "XSRF-TOKEN=first; Path=/"]), epoch: epoch)
+    let expired = "XSRF-TOKEN=\(value); Path=/; Expires=Thu, 01 Jan 1970 00:00:01 GMT"
+    await browser.absorb(.fake(for: url, headers: ["Set-Cookie": expired]), epoch: epoch)
+
+    let request = try await browser.prepare(URLRequest(url: url), channel: channel, api: .web, epoch: epoch)
+    #expect(request.value(forHTTPHeaderField: SNRequest.xsrfHeader) == "renewed")
+    #expect(transport.handshakes == 1)
+}

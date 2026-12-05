@@ -36,8 +36,6 @@ struct MultipartFile {
         defer { if !finished { try? FileManager.default.removeItem(at: url) } }
         let output = try FileHandle(forWritingTo: url)
         defer { try? output.close() }
-        let input = try FileHandle(forReadingFrom: source)
-        defer { try? input.close() }
 
         // A quote or a line break in a file name would end the header early;
         // nothing the service stores needs either.
@@ -50,16 +48,7 @@ struct MultipartFile {
         let headBytes = Data(head.utf8)
         try output.write(contentsOf: headBytes)
 
-        try input.seek(toOffset: UInt64(offset))
-        var remaining = length
-        while remaining > 0 {
-            let want = Int(min(remaining, Int64(Digests.sliceSize)))
-            guard let slice = try input.read(upToCount: want), !slice.isEmpty else {
-                throw SNError.malformedResponse("the file ended before its declared size")
-            }
-            try output.write(contentsOf: slice)
-            remaining -= Int64(slice.count)
-        }
+        try output.writeSlice(of: source, offset: offset, length: length)
         try output.write(contentsOf: Data("\r\n--\(boundary)--\r\n".utf8))
         finished = true
         return MultipartFile(

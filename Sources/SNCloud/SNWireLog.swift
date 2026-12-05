@@ -59,10 +59,10 @@ public enum SNWireLog {
 
     /// A body that never comes into memory: its size is all that can honestly
     /// be said about it.
-    static func receivedFile(_ response: HTTPURLResponse, bytes: Int64, for request: URLRequest) {
+    static func receivedFile(_ response: HTTPURLResponse, bytes: @autoclosure () -> Int64, for request: URLRequest) {
         guard isOn else { return }
         for line in describe(response, body: nil, for: request, level: level) { write(line) }
-        write("  ← body: \(bytes, .public) bytes into a file")
+        write("  ← body: \(bytes(), .public) bytes into a file")
     }
 
     static func redirected(from response: HTTPURLResponse, to request: URLRequest) {
@@ -198,7 +198,9 @@ public enum SNWireLog {
         case let array as [Any]:
             return array.map { redact($0, key: key) }
         case let text as String:
-            if let url = URL(string: text), url.scheme != nil, url.query != nil { return safe(url) }
+            let name = key?.lowercased() ?? ""
+            let expectsURL = name.hasSuffix("url") || name.hasSuffix("uri") || name == "href"
+            if let url = urlForLogging(text, expectsURL: expectsURL) { return safe(url) }
             return text
         default:
             return value
@@ -251,7 +253,8 @@ public enum SNWireLog {
         guard tag(for: field) == .secret else {
             // A `Location` to signed storage carries its signature in the
             // query, like any other URL here.
-            if let url = URL(string: value), url.scheme != nil, url.query != nil {
+            let expectsURL = ["location", "content-location", "referer"].contains(field.lowercased())
+            if let url = urlForLogging(value, expectsURL: expectsURL) {
                 return "\(arrow, .public) \(field, .public): \(safe(url), .public)"
             }
             return "\(arrow, .public) \(field, .public): \(value, .public)"
@@ -265,16 +268,34 @@ public enum SNWireLog {
         return secretFields.contains(where: { name.contains($0) }) ? .secret : .public
     }
 
+    private static func urlForLogging(_ text: String, expectsURL: Bool) -> URL? {
+        let candidate: URL?
+        // Recognizable storage links can occur under any key. Match the transfer client's percent-encoding.
+        if expectsURL || text.hasPrefix("//") || text.hasPrefix("/api/oss/") || text.starts(with: #/[A-Za-z][A-Za-z0-9.+-]*:///#) {
+            candidate = URL(string: text)
+        } else {
+            // In free-form text, require an unambiguous relative path so names like "/Buy milk?" survive.
+            guard text.hasPrefix("/") || text.hasPrefix("./") || text.hasPrefix("../") else { return nil }
+            candidate = URL(string: text, encodingInvalidCharacters: false)
+        }
+
+        guard let url = candidate, url.query != nil || url.user != nil || url.password != nil || url.fragment != nil else { return nil }
+        return url
+    }
+
     /// A URL without its query. A signed storage URL carries the signature
     /// there.
     static func safe(_ url: URL?) -> String {
         guard let url else { return "<no url>" }
         guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
-            return url.absoluteString
+            return "<unreadable URL>"
         }
         let count = parts.queryItems?.count ?? 0
         parts.query = nil
-        let base = parts.string ?? url.absoluteString
+        parts.user = nil
+        parts.password = nil
+        parts.fragment = nil
+        let base = parts.string ?? "<unreadable URL>"
         return count == 0 ? base : "\(base) (+\(count) query items)"
     }
 

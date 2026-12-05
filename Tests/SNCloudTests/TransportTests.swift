@@ -382,3 +382,50 @@ func responseCancellation(_ upload: Bool) async throws {
     }
     #expect(await ScriptedServer.stops(url))
 }
+
+@Test("The default transport download checks its byte limit before creating a file")
+func defaultDownloadLimit() async throws {
+    struct MemoryTransport: SNTransporting {
+        func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+            (Data([1, 2, 3]), .fake(for: request.url))
+        }
+    }
+
+    let request = URLRequest(url: .constant("https://storage.invalid/file"))
+    await #expect(throws: SNError.oversizedResponse(bytes: 3, limit: 2)) {
+        let (file, _) = try await MemoryTransport().download(request, limitBytes: 2) { _, _ in }
+        try FileManager.default.removeItem(at: file)
+    }
+    let (file, _) = try await MemoryTransport().download(request, limitBytes: 3) { _, _ in }
+    defer { try? FileManager.default.removeItem(at: file) }
+    #expect(try Data(contentsOf: file) == Data([1, 2, 3]))
+}
+
+@Test("A download cancelled before registration needs no delegate callback")
+func preCancelledDownload() async throws {
+    let router = DownloadRouter()
+    let queue = OperationQueue()
+    queue.isSuspended = true
+    let session = URLSession(configuration: .ephemeral, delegate: router, delegateQueue: queue)
+    defer {
+        queue.isSuspended = false
+        session.invalidateAndCancel()
+    }
+
+    let completed = Mutex(false)
+    let run = Task {
+        withUnsafeCurrentTask { $0?.cancel() }
+        defer { completed.withLock { $0 = true } }
+        return try await router.run(
+            URLRequest(url: .constant("https://example.invalid/file")),
+            ceiling: DownloadCeiling(limitBytes: 8), onProgress: { _, _ in }, in: session
+        )
+    }
+    await until("pre-cancellation to finish without a delegate", within: 2) { completed.withLock { $0 } }
+    queue.isSuspended = false
+    await #expect {
+        _ = try await run.value
+    } throws: { error in
+        (error as? URLError)?.code == .cancelled
+    }
+}

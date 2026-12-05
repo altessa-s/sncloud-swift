@@ -121,11 +121,13 @@ extension SNClient {
     private func convertedPages(of id: SNFileID) async throws -> [PNGPage] {
         let limit = Duration.seconds(Int(Self.conversionTimeout))
         let started = ContinuousClock.now
+        let generation = await session.loginGeneration()
         var waited: Duration = .zero
         while true {
             do {
                 return try await authorized(
-                    SNPath.noteToPNG, body: IDRequest(id: id), changes: false, timeout: Self.conversionTimeout, as: PNGAnswer.self
+                    SNPath.noteToPNG, body: IDRequest(id: id), changes: false, timeout: Self.conversionTimeout,
+                    generation: generation, as: PNGAnswer.self
                 ).pngPageVOList ?? []
             } catch SNError.rejected(code: "E0316", message: _) where waited < limit && ContinuousClock.now - started < limit {
                 try await channel.sleeper.sleep(for: Self.conversionPoll)

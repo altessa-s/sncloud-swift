@@ -207,3 +207,39 @@ func reportsProgressByPages() async throws {
     #expect(reports.map(\.0) == [1_000, 2_000])
     #expect(reports.allSatisfy { $0.1 == 2_000 })
 }
+
+@Test("A conversion poll belongs to the login that requested the export")
+func conversionPollAfterRelogin() async throws {
+    final class LoginDuringSleep: SNSleeping {
+        let session = Mutex<SNSession?>(nil)
+
+        func sleep(for duration: Duration) async throws {
+            let current = session.withLock { $0 }
+            _ = try await current?.logIn(account: "other@example.invalid", password: "synthetic")
+        }
+    }
+
+    let transport = ScriptedTransport([
+        .refused("E0316"), .ok(#""randomCode":"r","timestamp":1"#), .ok(#""token":"replacement""#), .ok(),
+    ])
+    let sleeper = LoginDuringSleep()
+    let session = SNSession(transport: transport, secrets: InMemorySecrets([.accessToken: liveToken]), sleeper: sleeper)
+    sleeper.session.withLock { $0 = session }
+    defer { sleeper.session.withLock { $0 = nil } }
+
+    await #expect(throws: SNError.notLoggedIn) {
+        _ = try await SNClient(session: session).pngs(ofNote: SNFileID(rawValue: 42))
+    }
+    #expect(transport.calls.filter { $0.url?.path.hasSuffix("/note/to/png") == true }.count == 1)
+}
+
+@Test("An export page with a missing URL is rejected before fetching storage", arguments: ["{}", #"{"url":""}"#])
+func missingPNGLink(_ page: String) async throws {
+    let transport = ScriptedTransport([.ok(#""pngPageVOList":[\#(page)]"#), .init(bytes: pngSignature)])
+    let (client, _, _) = loggedInClient(transport)
+    await #expect(throws: SNError.malformedResponse("PNG link is not a URL")) {
+        let files = try await client.pngs(ofNote: SNFileID(rawValue: 42))
+        for file in files { try FileManager.default.removeItem(at: file) }
+    }
+    #expect(transport.calls.count == 1)
+}

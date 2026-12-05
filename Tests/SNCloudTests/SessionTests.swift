@@ -205,3 +205,9 @@ func pinsATokenToItsLogin() async throws {
     await #expect(throws: SNError.notLoggedIn) { try await session.accessToken(forGeneration: login) }
     #expect(try await session.accessToken(forGeneration: nil) == liveToken)
 }
+
+@Test("An unrepresentable session start time fails when forming the channel")
+func unrepresentableSessionStart() async throws {
+    let session = SNSession(secrets: InMemorySecrets([.accessToken: liveToken]), now: { Date(timeIntervalSince1970: 1e20) })
+    await #expect(throws: SNError.self) { _ = try await session.socketCredentials() }
+}

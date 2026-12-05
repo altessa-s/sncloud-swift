@@ -22,7 +22,11 @@ extension SNClient {
         order: SNSortOrder = .name,
         ascending: Bool = true
     ) async throws -> [SNEntry] {
-        try await pages { page, generation in
+        try await list(folder, order: order, ascending: ascending, generation: session.loginGeneration())
+    }
+
+    private func list(_ folder: SNFileID, order: SNSortOrder, ascending: Bool, generation: Int) async throws -> [SNEntry] {
+        try await pages(generation: generation) { page, generation in
             let answer = try await authorized(
                 SNPath.list,
                 body: ListRequest(
@@ -94,9 +98,10 @@ extension SNClient {
     /// different subsets of the counts: an empty page, a total reached, or the
     /// last of the pages the answer said there were.
     func pages<Item>(
+        generation fixed: Int? = nil,
         _ fetch: (Int, Int) async throws -> (entries: [Item], total: Int64?, pages: Int64?)
     ) async throws -> [Item] {
-        let generation = await session.loginGeneration()
+        let generation = if let fixed { fixed } else { await session.loginGeneration() }
         var all: [Item] = []
         for page in 1...Self.pageCeiling {
             let (entries, total, pages) = try await fetch(page, generation)
@@ -116,12 +121,15 @@ extension SNClient {
     /// listing of its parent. A name already taken is `alreadyExists`.
     @discardableResult
     public func createFolder(named name: String, in parent: SNFileID = .root) async throws -> SNEntry {
+        let generation = await session.loginGeneration()
         try await authorized(
             SNPath.createFolder,
             body: FolderRequest(fileName: name, directoryId: parent),
-            changes: true
+            changes: true,
+            generation: generation
         )
-        guard let folder = try await list(parent).first(where: { $0.isFolder && $0.name == name }) else {
+        let entries = try await list(parent, order: .name, ascending: true, generation: generation)
+        guard let folder = entries.first(where: { $0.isFolder && $0.name == name }) else {
             throw SNError.malformedResponse("the new folder \(name) is not in its parent's listing")
         }
         return folder

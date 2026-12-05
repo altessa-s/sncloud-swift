@@ -32,15 +32,18 @@ public protocol SNTransporting: Sendable {
 }
 
 public extension SNTransporting {
-    /// The default goes through `send`. Doubles in tests have no need for the
-    /// file path, and a double serves what the fixture wrote — it has nothing
-    /// to overrun, so no ceiling is kept here.
+    /// The default buffers the reply through `send` and checks its size before
+    /// writing the temporary file. The streaming transport checks as bytes arrive.
     func download(
         _ request: URLRequest,
         limitBytes: Int64,
         onProgress: @escaping TransferProgress
     ) async throws -> (URL, HTTPURLResponse) {
         let (data, response) = try await send(request)
+        let ceiling = DownloadCeiling(limitBytes: limitBytes)
+        if let refusal = ceiling.refusal(written: Int64(data.count), expected: response.expectedContentLength) {
+            throw refusal
+        }
         let url = try ScratchFile.write(data)
         onProgress(Int64(data.count), Int64(data.count))
         return (url, response)
