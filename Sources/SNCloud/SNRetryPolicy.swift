@@ -92,15 +92,23 @@ public struct SNRetryPolicy: Sendable {
         // Clamped as numbers, before any becomes a `Duration`: the header is
         // the server's to write, and `.seconds(_:)` traps on an infinite or
         // enormous value instead of saturating.
+        guard maxDelay > .zero else { return .zero }
         let ceiling = maxDelay.snSeconds
-        if let retryAfter, retryAfter.isFinite, retryAfter > 0 {
-            return .seconds(min(retryAfter, ceiling))
+        func bounded(_ seconds: Double) -> Duration {
+            seconds >= ceiling ? maxDelay : .seconds(max(0, seconds))
         }
-        let exponent = max(0, attempt - 2)
-        let seconds = min(baseDelay.snSeconds * pow(multiplier, Double(exponent)), ceiling)
+        if let retryAfter, retryAfter.isFinite, retryAfter >= 0 {
+            return bounded(retryAfter)
+        }
+
+        guard baseDelay > .zero else { return .zero }
+        let exponent = max(2, attempt) - 2
+        let seconds = max(0, min(baseDelay.snSeconds * pow(multiplier, Double(exponent)), ceiling))
         let spread = seconds * jitter
+        // Random sampling requires a finite, nonnegative width even for a caller-supplied policy.
+        guard spread >= 0, (spread * 2).isFinite else { return bounded(seconds) }
         let delay = seconds + random(-spread...spread)
-        return .seconds(delay.isFinite ? min(max(delay, 0), ceiling) : ceiling)
+        return delay.isFinite ? bounded(delay) : maxDelay
     }
 }
 

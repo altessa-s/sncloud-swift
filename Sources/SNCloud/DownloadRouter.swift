@@ -52,17 +52,26 @@ final class DownloadRouter: NSObject, URLSessionDownloadDelegate, Sendable {
             try await withCheckedThrowingContinuation { continuation in
                 // Filed before the task is started, so that no report can
                 // arrive before there is anybody to hand it to.
-                waiting.withLock {
-                    $0[task.taskIdentifier] = Waiting(
+                let registered = waiting.withLock { waiters in
+                    // Cancellation can run before registration. Only a registered
+                    // waiter can rely on the delegate to deliver its cancellation.
+                    guard !Task.isCancelled else { return false }
+                    waiters[task.taskIdentifier] = Waiting(
                         ceiling: ceiling,
                         onProgress: onProgress,
                         outcome: continuation
                     )
+                    return true
                 }
-                task.resume()
+                if registered {
+                    task.resume()
+                } else {
+                    task.cancel()
+                    continuation.resume(throwing: URLError(.cancelled))
+                }
             }
         } onCancel: {
-            task.cancel()
+            if waiting.withLock({ $0[task.taskIdentifier] != nil }) { task.cancel() }
         }
     }
 

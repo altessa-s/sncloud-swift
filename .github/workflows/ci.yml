@@ -85,3 +85,4 @@ jobs:
       # one framework this links is RedactLog's public release, fetched by
       # `Scripts/fetch-redactlog.sh` and checked against `Scripts/RedactLog.pin`.
       - run: Scripts/build-xcframework.sh
+      - run: bash Tests/Framework/digest-abi.sh build/SNCloud.xcframework

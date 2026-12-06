@@ -208,18 +208,20 @@ struct Commands {
     }
 
     private func ids() throws -> [SNFileID] {
-        let ids = arguments.compactMap(Int64.init).map(SNFileID.init(rawValue:))
-        guard !ids.isEmpty else { SNCtl.fail("this command needs identifiers, as `snctl bin` lists them") }
-        return ids
+        guard !arguments.isEmpty else { SNCtl.fail("this command needs identifiers, as `snctl bin` lists them") }
+        return try arguments.map { argument in
+            guard let id = Int64(argument) else { throw InvalidIdentifier(argument: argument) }
+            return SNFileID(rawValue: id)
+        }
     }
 
     private func png() async throws {
         let path = try argument(0, "the path of a note")
         guard let entry = try await device.entry(atPath: path) else { SNCtl.fail("no such entry: \(path)") }
         let directory = URL(fileURLWithPath: arguments.count > 1 ? arguments[1] : ".")
+        let stem = (try Self.localName(entry.name) as NSString).deletingPathExtension
         let pages = try await web.pngs(ofNote: entry.id, onProgress: progress)
         Terminal.note("")
-        let stem = (try Self.localName(entry.name) as NSString).deletingPathExtension
         // Each page swapped in one step, as `get` does, and whatever was not
         // placed is removed rather than left in the temporary directory.
         defer { for page in pages { try? FileManager.default.removeItem(at: page) } }
@@ -302,4 +304,9 @@ extension Commands {
         }
         return name
     }
+}
+
+private struct InvalidIdentifier: Error, CustomStringConvertible {
+    let argument: String
+    var description: String { "invalid file identifier: \(argument)" }
 }

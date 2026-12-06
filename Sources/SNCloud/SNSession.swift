@@ -80,7 +80,7 @@ public actor SNSession {
 
     /// The number the `channel` header ends with: milliseconds since the epoch,
     /// taken once, as the official client takes it once per process.
-    private let started: String
+    private let started: Result<String, any Error>
 
     /// Who this installation is to the service — made the first time it is
     /// asked for, and kept in the store from then on, logins and logouts
@@ -105,7 +105,7 @@ public actor SNSession {
             SNRequest.equipmentHeader: identity.equipmentHeader,
         ]
         if withChannel, let token {
-            headers[SNRequest.channelHeader] = identity.channel(token: token, started: started)
+            headers[SNRequest.channelHeader] = identity.channel(token: token, started: try started.get())
         }
         return headers
     }
@@ -113,7 +113,7 @@ public actor SNSession {
     /// What the socket.io channel is opened with: the token, the device as the
     /// `channel` header names it, and the same per-process number.
     func socketCredentials() throws -> (token: String, type: String, random: String) {
-        (try accessToken(), try identity().socketType, started)
+        (try accessToken(), try identity().socketType, try started.get())
     }
 
     public init(
@@ -127,7 +127,7 @@ public actor SNSession {
         self.channel = SNChannel(endpoints: endpoints, transport: transport, policy: policy, sleeper: sleeper)
         self.secrets = secrets
         self.now = now
-        self.started = String(Int64(now().timeIntervalSince1970 * 1000))
+        self.started = Result { try String(now().wireMilliseconds(rounded: .towardZero)) }
     }
 
     public var endpoints: SNEndpoints { channel.endpoints }
@@ -338,19 +338,18 @@ public actor SNSession {
     /// erase the one the person has just made.
     public func logOut() async throws {
         let session = generation
-        let token = try cachedToken ?? secrets.secret(.accessToken)
         var failure: (any Error)?
-        if let token {
-            do {
+        do {
+            if let token = try cachedToken ?? secrets.secret(.accessToken) {
                 try await channel.call(
                     SNPath.logout, body: EmptyBody(), token: token,
                     headers: try appHeaders(token: token, channel: false), changes: true
                 )
-            } catch SNError.sessionExpired {
-                // Nothing left to end.
-            } catch {
-                failure = error
             }
+        } catch SNError.sessionExpired {
+            // Nothing left to end.
+        } catch {
+            failure = error
         }
         // Overtaken by a login: the session this logout was about is gone, and
         // its answer — whatever it was — is news about nothing current.

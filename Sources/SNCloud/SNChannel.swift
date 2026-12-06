@@ -320,8 +320,9 @@ actor BrowserState {
             } else {
                 cookies[cookie.name] = cookie.value
             }
-            if cookie.name == SNRequest.xsrfCookie, !cookie.value.isEmpty {
-                xsrf = cookie.value
+            if cookie.name == SNRequest.xsrfCookie {
+                // A deletion invalidates the matching request header as well.
+                xsrf = cookies[cookie.name].flatMap { $0.isEmpty ? nil : $0 }
             }
         }
     }

@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 import Foundation
+import RedactLog
 import Synchronization
 @testable import SNCloud
 import Testing
@@ -486,4 +487,79 @@ func abortsAFailedMultipartUpload() async throws {
     #expect(abort.httpMethod == "DELETE")
     #expect(abort.url?.query == "uploadId=up-9")
     #expect(transport.calls[transport.calls.count - 2].jsonBody["method"] as? String == "DELETE")
+}
+
+@Test("Wire URL diagnostics omit URL credentials and signed relative queries")
+func wireURLCredentials() throws {
+    let url = URL.constant("https://sample:private@example.invalid/file#private")
+    #expect(SNWireLog.safe(url) == "https://example.invalid/file")
+    let location = SNWireLog.headerLine(field: "Location", value: "../file?sig=private", arrow: "←")
+    #expect(!"\(location)".contains("private"))
+    let body = Data(#"{"url":"/api/oss/download?sig=private","other":"https://sample:private@example.invalid/file"}"#.utf8)
+    let logged = try #require(SNWireLog.bodyText(body, contentType: "application/json", level: .bodies))
+    #expect(!logged.contains("private"))
+    #expect(logged.contains("/api/oss/download"))
+
+    let phrases = ["Buy milk?", "What is truth? Jesting Pilate said.", "Note: see section #1", "draft?.note", "/Buy milk?"]
+    let phrasesJSON = try JSONEncoder().encode(phrases)
+    let loggedPhrases = try #require(SNWireLog.bodyText(phrasesJSON, contentType: "application/json", level: .bodies))
+    #expect(try JSONDecoder().decode([String].self, from: Data(loggedPhrases.utf8)) == phrases)
+    for phrase in phrases {
+        let header = SNWireLog.headerLine(field: "X-Note", value: phrase, arrow: "←")
+        #expect(header.rendered(with: DigestMasker()) == "← X-Note: \(phrase)")
+    }
+
+    for path in ["/path", "./file", "//example.invalid/file"] {
+        let link = "\(path)#private"
+        let header = SNWireLog.headerLine(field: "Location", value: link, arrow: "←")
+        #expect(header.rendered(with: DigestMasker()) == "← Location: \(path)")
+
+        let json = try JSONEncoder().encode(link)
+        let loggedLink = try #require(SNWireLog.bodyText(json, contentType: "application/json", level: .bodies))
+        #expect(try JSONDecoder().decode(String.self, from: Data(loggedLink.utf8)) == path)
+    }
+
+    let bare = SNWireLog.headerLine(field: "Location", value: "callback#private", arrow: "←")
+    #expect(bare.rendered(with: DigestMasker()) == "← Location: callback")
+}
+
+@Test("Wire logging redacts URLs that the transfer client percent-encodes")
+func wireURLsWithUnescapedPaths() throws {
+    let links = [
+        ("https://storage.invalid/My Notes.note?sig=private", "https://storage.invalid/My%20Notes.note (+1 query items)"),
+        ("https://storage.invalid/日本語.note?sig=private", "https://storage.invalid/%E6%97%A5%E6%9C%AC%E8%AA%9E.note (+1 query items)"),
+        ("a+b.1-2://user:private@example.invalid/[My Notes].note#private", "a+b.1-2://example.invalid/%5BMy%20Notes%5D.note"),
+    ]
+    for (link, expected) in links {
+        let body = try JSONEncoder().encode(["url": link])
+        let logged = try #require(SNWireLog.bodyText(body, contentType: "application/json", level: .bodies))
+        #expect(try JSONDecoder().decode([String: String].self, from: Data(logged.utf8)) == ["url": expected])
+    }
+
+    let redirects = links + [
+        ("/My Notes.note?sig=private", "/My%20Notes.note (+1 query items)"),
+        ("日本語.note?sig=private", "%E6%97%A5%E6%9C%AC%E8%AA%9E.note (+1 query items)"),
+    ]
+    for (link, expected) in redirects {
+        let header = SNWireLog.headerLine(field: "Location", value: link, arrow: "←")
+        #expect(header.rendered(with: DigestMasker()) == "← Location: \(expected)")
+    }
+}
+
+@Test("JSON wire logging recognizes relative storage links and URL fields", arguments: [
+    ("url", "/api/oss/download/My Notes.note?sig=private", "/api/oss/download/My%20Notes.note (+1 query items)"),
+    ("value", "/api/oss/download/日本語.note?sig=private", "/api/oss/download/%E6%97%A5%E6%9C%AC%E8%AA%9E.note (+1 query items)"),
+    ("value", "/api/oss/download?file=My Notes.note&sig=private", "/api/oss/download (+2 query items)"),
+    ("value", "//storage.invalid/My Notes.note?sig=private", "//storage.invalid/My%20Notes.note (+1 query items)"),
+    ("value", "//user:private@storage.invalid/日本語.note", "//storage.invalid/%E6%97%A5%E6%9C%AC%E8%AA%9E.note"),
+    ("s3Url", "/[part].note?sig=private", "/%5Bpart%5D.note (+1 query items)"),
+    ("fullUploadUrl", "My Notes.note?sig=private", "My%20Notes.note (+1 query items)"),
+    ("partUploadUrl", "?part=1&sig=private", " (+2 query items)"),
+    ("assetURI", "./[part].note#private", "./%5Bpart%5D.note"),
+    ("href", "My Notes.note#private", "My%20Notes.note"),
+])
+func wireRelativeJSONLinks(key: String, link: String, expected: String) throws {
+    let body = try JSONEncoder().encode([key: link])
+    let logged = try #require(SNWireLog.bodyText(body, contentType: "application/json", level: .bodies))
+    #expect(try JSONDecoder().decode([String: String].self, from: Data(logged.utf8)) == [key: expected])
 }

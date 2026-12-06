@@ -115,3 +115,26 @@ func honoursRetryAfter() {
     // 300 ms × 3, compared in seconds: the product is not exact in binary.
     #expect(abs(policy.delay(beforeAttempt: 3, retryAfter: nil, random: { _ in 0 }).snSeconds - 0.9) < 1e-9)
 }
+
+@Test("Retry-After zero schedules an immediate retry")
+func retryAfterZero() {
+    #expect(SNRetryPolicy.default.delay(beforeAttempt: 2, retryAfter: 0) == .zero)
+}
+
+@Test("Retry arithmetic accepts boundary attempts and cannot form an invalid jitter range")
+func retryParameterBounds() {
+    let policy = SNRetryPolicy(baseDelay: .seconds(2), jitter: -1)
+    #expect(policy.delay(beforeAttempt: .min, retryAfter: nil) == .seconds(2))
+    let negative = SNRetryPolicy(baseDelay: .seconds(-1))
+    #expect(negative.delay(beforeAttempt: 2, retryAfter: nil) == .zero)
+
+    let zero = SNRetryPolicy(baseDelay: .zero)
+    #expect(zero.delay(beforeAttempt: .max, retryAfter: nil) == .zero)
+    #expect(zero.delay(beforeAttempt: .max, retryAfter: 3) == .seconds(3))
+
+    let negativeMultiplier = SNRetryPolicy(baseDelay: .seconds(-1), multiplier: -2, jitter: 0)
+    #expect(negativeMultiplier.delay(beforeAttempt: 3, retryAfter: nil) == .zero)
+
+    let huge = SNRetryPolicy(baseDelay: .seconds(4), jitter: .greatestFiniteMagnitude)
+    #expect(huge.delay(beforeAttempt: 2, retryAfter: nil) <= huge.maxDelay)
+}

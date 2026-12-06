@@ -175,3 +175,103 @@ func failedRelogin() async throws {
     #expect(try secrets.secret(.accessToken) == nil)
     await #expect(throws: SNError.notLoggedIn) { _ = try await session.accessToken() }
 }
+
+@Test("Logout still clears local state when reading the stored token fails")
+func logoutReadFailure() async throws {
+    struct UnreadableToken: SNSecretStoring {
+        let store = InMemorySecrets([.accessToken: "synthetic", .account: "user@example.invalid"])
+        func secret(_ which: SNSecret) throws -> String? {
+            if which == .accessToken { throw CocoaError(.fileReadNoPermission) }
+            return try store.secret(which)
+        }
+        func keep(_ value: String, as which: SNSecret) throws { try store.keep(value, as: which) }
+        func discard(_ which: SNSecret) throws { try store.discard(which) }
+    }
+
+    let secrets = UnreadableToken()
+    let session = SNSession(transport: ScriptedTransport([]), secrets: secrets)
+    let epoch = await session.channel.browser.epoch
+    await #expect(throws: CocoaError(.fileReadNoPermission)) { try await session.logOut() }
+    #expect(try secrets.store.secret(.accessToken) == nil)
+    #expect(try secrets.store.secret(.account) == nil)
+    #expect(await session.channel.browser.epoch == epoch + 1)
+}
+
+/// Switch sessions after the channel has accepted the first response's epoch,
+/// before the caller can use that response to construct its next request.
+private final class SwitchingResponse: HTTPURLResponse, @unchecked Sendable {
+    let switchOnce = Mutex<(@Sendable () -> Void)?>(nil)
+
+    override var statusCode: Int {
+        let action = switchOnce.withLock { action in
+            defer { action = nil }
+            return action
+        }
+        action?()
+        return super.statusCode
+    }
+}
+
+/// The synchronous status getter waits for a session actor. Give the caller its own
+/// queue so even a single cooperative worker stays available to perform the switch.
+private final class ResponseExecutor: TaskExecutor {
+    private let queue = DispatchQueue(label: "SNCloudTests.switching-response")
+
+    func enqueue(_ job: consuming ExecutorJob) {
+        let job = UnownedJob(job)
+        queue.async { job.runSynchronously(on: self.asUnownedTaskExecutor()) }
+    }
+}
+
+private final class SwitchingTransport: SNTransporting {
+    let paths = Mutex<[String]>([])
+    let session = Mutex<SNSession?>(nil)
+    let secrets = InMemorySecrets([.accessToken: "first"])
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let url = try #require(request.url)
+        paths.withLock { $0.append(url.path) }
+        let response = try #require(SwitchingResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
+        if let current = session.withLock({ session in
+            defer { session = nil }
+            return session
+        }) {
+            response.switchOnce.withLock { action in
+                action = { [secrets] in
+                    let done = DispatchSemaphore(value: 0)
+                    Task.detached {
+                        defer { done.signal() }
+                        do {
+                            try await current.forget()
+                            try secrets.keep("replacement", as: .accessToken)
+                        } catch {
+                            Issue.record("could not replace the synthetic login: \(error)")
+                        }
+                    }
+                    #expect(done.wait(timeout: .now() + 5) == .success)
+                }
+            }
+        }
+        let body = #"{"success":true,"summaryDOList":[{"id":42}],"userFileVOList":[{"id":42,"fileName":"sample","isFolder":"Y"}]}"#
+        return (Data(body.utf8), response)
+    }
+}
+
+@Test("Dependent folder and digest requests keep their starting login", arguments: ["folder", "digest", "group"])
+func dependentRequestGeneration(_ operation: String) async throws {
+    let transport = SwitchingTransport()
+    let endpoints = SNEndpoints.privateCloud(.constant("https://cloud.invalid"))
+    let session = SNSession(endpoints: endpoints, transport: transport, secrets: transport.secrets)
+    transport.session.withLock { $0 = session }
+    defer { transport.session.withLock { $0 = nil } }
+    let id = SNDigestID(rawValue: 42)
+    await #expect(throws: SNError.notLoggedIn) {
+        try await withTaskExecutorPreference(ResponseExecutor()) {
+            switch operation {
+            case "folder": _ = try await SNClient(session: session).createFolder(named: "sample")
+            case "digest": try await SNDigestClient(session: session).update(id, with: SNDigestDraft(content: "changed"))
+            default: try await SNDigestClient(session: session).updateGroup(id, name: "changed")
+            }
+        }
+    }
+    #expect(transport.paths.withLock { $0.count } == 1)
+}
