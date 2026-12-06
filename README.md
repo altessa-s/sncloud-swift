@@ -197,7 +197,7 @@ check` — read-only — or `snctl check --write`, which uploads, downloads and 
 and back, and makes, changes and deletes a to-do list, a task and a digest tag; `--digests` adds a digest group and a digest, which the service
 only marks deleted. Beyond `check`, a command per call: `ls`, `stat`, `get`, `put`, `mkdir`, `rm`, `mv`, `space` on the device API; `web-ls`,
 `user`, `folders`, `bin`, `restore`, `purge`, `empty-bin`, `png` on the web API; `todo`, `digests`; `watch` for the change feed. `snctl -h` lists
-them. `SNCLOUD_WIRE_LOG=headers|bodies` shows the exchange with every credential masked. `--private <url>` points it at a private cloud.
+them. `SNCLOUD_WIRE_LOG=headers|bodies` shows the exchange with every credential masked. `--private <url>` points it at a private cloud, `--china` at the China region, and `SNCTL_HOME` moves the secrets directory.
 
 ## Tests
 
