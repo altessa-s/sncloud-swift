@@ -11,8 +11,9 @@ import SNCloud
 /// For whoever develops this package: every command is one call or a few, and
 /// `SNCLOUD_WIRE_LOG=headers` (or `bodies`) shows the exchange with every
 /// credential masked. The password is asked for at the terminal and never kept;
-/// the token, the account and the installation's UUID are kept in
-/// `~/.config/snctl/secrets.json` (see `FileSecrets`).
+/// the token, the account and the installation's UUID are kept in a
+/// per-server `0600` file under `~/.config/snctl` (or `$SNCTL_HOME`; see
+/// `FileSecrets`).
 @main
 struct SNCtl {
     static let usage = """
