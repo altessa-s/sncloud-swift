@@ -31,7 +31,7 @@ let package = Package(
     // `Scripts/RedactLog.pin` names it, and `Scripts/fetch-redactlog.sh` checks
     // the two pins agree.
     dependencies: [
-        .package(url: "https://github.com/altessa-s/redactlog-swift.git", exact: "0.10.2"),
+        .package(url: "https://github.com/altessa-s/redactlog-swift.git", exact: "0.10.3"),
     ],
     targets: [
         .target(

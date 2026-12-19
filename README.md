@@ -14,7 +14,7 @@ alongside [rmcloud-swift](https://github.com/altessa-s/rmcloud-swift).
 
 ## What it depends on
 
-[`RedactLog`](https://github.com/altessa-s/redactlog-swift), for the lines it writes, pinned to a release tag (`exact: "0.10.2"`) — the same one
+[`RedactLog`](https://github.com/altessa-s/redactlog-swift), for the lines it writes, pinned to a release tag (`exact: "0.10.3"`) — the same one
 `rmcloud-swift` pins. Nothing else.
 
 - **The secrets arrive through a port.** `SNSecretStoring` asks for `accessToken`, `account` and `clientID` by name — the last is the installation's
