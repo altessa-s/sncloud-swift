@@ -12,6 +12,7 @@ import Foundation
 /// object or a signed form. One copy of that, here, so the two layers cannot
 /// drift on a rule about credentials or checksums.
 struct Transfers {
+    /// The channel whose transport, retry policy and sleeper every transfer uses.
     let channel: SNChannel
 
     /// The ceiling on a download whose size nobody declared. The service
@@ -39,32 +40,44 @@ struct Transfers {
     ) async throws -> URL {
         let transport = channel.transport
         var request = SNRequest.to(url)
+
         if let range {
             request.setValue("bytes=\(range.lowerBound)-\(range.upperBound)", forHTTPHeaderField: "Range")
         }
-        let file = try await withRetry(policy: channel.policy, sleeper: channel.sleeper, retrying: channel.policy.shouldRetry) {
+
+        let file = try await withRetry(
+            policy: channel.policy, sleeper: channel.sleeper, retrying: channel.policy.shouldRetry
+        ) {
             let (file, response) = try await transport.download(request, limitBytes: limit, onProgress: onProgress)
+
             do {
                 try Self.storageAccepted(response, url: url)
+
                 if let range { try Self.served(range, response: response, file: file) }
             } catch {
                 try? FileManager.default.removeItem(at: file)
                 throw error
             }
+
             return file
         }
+
         guard range == nil, let expected = expected?.lowercased(), !expected.isEmpty else { return file }
+
         let actual: String
+
         do {
             actual = try Digests.md5(ofFile: file).md5
         } catch {
             try? FileManager.default.removeItem(at: file)
             throw error
         }
+
         guard actual == expected else {
             try? FileManager.default.removeItem(at: file)
             throw SNError.checksumMismatch(expected: expected, actual: actual)
         }
+
         return file
     }
 
@@ -99,10 +112,12 @@ struct Transfers {
                 // The object's key is the stored name: the URL's last component,
                 // which is what the official app sends back as `innerName`.
                 let key = objectURL.lastPathComponent
+
                 if original.size > Self.chunkSize, let signer {
                     try await multipart(original, to: objectURL, key: key, signer: signer, onProgress: onProgress)
                     return key
                 }
+
                 if let object = slot.object {
                     try await put(original.file, to: object, onProgress: onProgress)
                     return slot.innerName ?? key
@@ -111,16 +126,22 @@ struct Transfers {
         default:
             break
         }
+
         if let form = slot.form {
-            let stored = try await post(original, to: form.moved(to: server), token: server?.token, onProgress: onProgress)
+            let stored = try await post(
+                original, to: form.moved(to: server), token: server?.token, onProgress: onProgress)
+
             guard let stored = stored ?? slot.innerName else {
                 throw SNError.malformedResponse("the upload named no stored file")
             }
+
             return stored
         }
+
         throw SNError.malformedResponse("upload/apply named nowhere to put the bytes")
     }
 
+    /// PUTs the file to a signed S3 object with an unsigned payload, retrying as the channel's policy allows.
     private func put(_ file: URL, to target: UploadSlot.Object, onProgress: @escaping TransferProgress) async throws {
         var request = SNRequest.to(target.url, method: "PUT")
         request.setValue(target.authorization, forHTTPHeaderField: "Authorization")
@@ -142,41 +163,53 @@ struct Transfers {
         onProgress: @escaping TransferProgress
     ) async throws -> String? {
         let size = original.size
+
         guard size > Self.chunkSize, let parts = form.partURL else {
             let answer = try await send(original, 0..<size, to: (form.url, token), as: FormAnswer.self) {
                 onProgress(min($0, size), size)
             }
+
             // One server answers with the MD5 it computed, another with null; a
             // null is no disagreement.
             if let echoed = answer.md5?.lowercased(), !echoed.isEmpty, echoed != original.md5 {
                 throw SNError.checksumMismatch(expected: original.md5, actual: echoed)
             }
+
             return answer.innerName
         }
 
         // `{milliseconds}_{uuid}`, the tablets' shape.
         let uploadID = "\(Int64(Date().timeIntervalSince1970 * 1000))_\(UUID().uuidString.lowercased())"
         let count = Int((size + Self.chunkSize - 1) / Self.chunkSize)
+
         for index in 0..<count {
             let offset = Int64(index) * Self.chunkSize
             let length = min(Self.chunkSize, size - offset)
+
             guard var target = URLComponents(url: parts, resolvingAgainstBaseURL: false) else {
                 throw SNError.malformedResponse("part upload URL")
             }
-            target.queryItems = (target.queryItems ?? []) + [
-                URLQueryItem(name: "uploadId", value: uploadID),
-                URLQueryItem(name: "partNumber", value: String(index + 1)),
-                URLQueryItem(name: "totalChunks", value: String(count)),
-            ]
+
+            target.queryItems =
+                (target.queryItems ?? []) + [
+                    URLQueryItem(name: "uploadId", value: uploadID),
+                    URLQueryItem(name: "partNumber", value: String(index + 1)),
+                    URLQueryItem(name: "totalChunks", value: String(count)),
+                ]
+
             guard let url = target.url else { throw SNError.malformedResponse("part upload URL") }
+
             let answer = try await send(original, offset..<(offset + length), to: (url, token), as: PartAnswer.self) {
                 onProgress(offset + min($0, length), size)
             }
+
             if let echoed = answer.chunkMd5?.lowercased(), !echoed.isEmpty {
                 let actual = try Digests.md5(ofFile: original.file, offset: offset, length: length).md5
+
                 guard echoed == actual else { throw SNError.checksumMismatch(expected: actual, actual: echoed) }
             }
         }
+
         return nil
     }
 
@@ -199,13 +232,19 @@ struct Transfers {
             length: range.upperBound - range.lowerBound,
             name: original.name
         )
+
         defer { try? FileManager.default.removeItem(at: form.url) }
+
         let url = target.url
         var request = SNRequest.to(url, method: "POST")
+
         if let token = target.token { request.setValue(token, forHTTPHeaderField: SNRequest.accessTokenHeader) }
+
         request.setValue(form.contentType, forHTTPHeaderField: "Content-Type")
         let transport = channel.transport
-        return try await withRetry(policy: channel.policy, sleeper: channel.sleeper, retrying: channel.policy.shouldRetry) {
+        return try await withRetry(
+            policy: channel.policy, sleeper: channel.sleeper, retrying: channel.policy.shouldRetry
+        ) {
             // What `URLSession` counts is the form, framing and all; what the
             // caller is told is the file's own bytes.
             let header = form.headerLength
@@ -230,15 +269,18 @@ struct Transfers {
         guard response.statusCode == 206 else {
             throw SNError.malformedResponse("asked for bytes \(range), answered \(response.statusCode) instead of 206")
         }
+
         guard let header = response.value(forHTTPHeaderField: "Content-Range"),
-              let declared = ContentRange(header)
+            let declared = ContentRange(header)
         else { throw SNError.malformedResponse("asked for bytes \(range), the answer named no range it served") }
+
         let size = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? -1
         let reachesEnd = declared.total.map { declared.last == $0 - 1 } ?? false
+
         guard declared.first == range.lowerBound,
-              declared.last <= range.upperBound,
-              declared.last == range.upperBound || reachesEnd,
-              size == declared.last - declared.first + 1
+            declared.last <= range.upperBound,
+            declared.last == range.upperBound || reachesEnd,
+            size == declared.last - declared.first + 1
         else {
             throw SNError.malformedResponse("asked for bytes \(range), served \(header) in \(size) bytes")
         }
@@ -249,7 +291,9 @@ struct Transfers {
     /// person out.
     static func storageAccepted(_ response: HTTPURLResponse, url: URL) throws {
         guard let refusal = SNError.fromHTTP(response) else { return }
+
         if case .sessionExpired = refusal { throw SNError.http(status: 401, path: url.path()) }
+
         throw refusal
     }
 }
@@ -257,26 +301,39 @@ struct Transfers {
 /// `Content-Range: bytes <first>-<last>/<total>`, with `*` for a total the
 /// server does not know.
 struct ContentRange: Equatable {
+    /// Offset of the first byte in the range.
     let first: Int64
+    /// Offset of the last byte in the range, inclusive.
     let last: Int64
+    /// Size of the whole file, or `nil` when the server sent `*`.
     let total: Int64?
 
+    /// Parses a `Content-Range` header value. Returns `nil` unless it is `bytes first-last/total` with `last >= first`
+    /// and `total > last`.
     init?(_ header: String) {
         let text = header.trimmingCharacters(in: .whitespaces)
+
         guard text.lowercased().hasPrefix("bytes ") else { return nil }
+
         let spec = text.dropFirst("bytes ".count)
         let halves = spec.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
+
         guard halves.count == 2 else { return nil }
+
         let ends = halves[0].split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+
         guard ends.count == 2, let first = Int64(ends[0]), let last = Int64(ends[1]), first >= 0, last >= first
         else { return nil }
+
         let total: Int64?
         if halves[1] == "*" {
             total = nil
         } else {
             guard let value = Int64(halves[1]), value > last else { return nil }
+
             total = value
         }
+
         self.first = first
         self.last = last
         self.total = total
@@ -286,25 +343,36 @@ struct ContentRange: Equatable {
 /// Where a private cloud's upload form goes, and the token it wants: the
 /// configured server, never whatever host an answer named.
 struct FormServer: Sendable {
+    /// The configured server's base URL.
     let host: URL
+    /// The token sent with the form.
     let token: String
 }
 
 /// One request the service is asked to sign for S3: `file/s3/auth`'s body.
 struct S3SigningRequest: Sendable {
+    /// The HTTP method of the request to sign.
     let method: String
+    /// The query parameters of the request.
     let params: [String: String]
+    /// The S3 object key the request is for.
     let key: String
+    /// The request body, when there is one.
     let body: String?
 }
 
 /// What `file/s3/auth` answers with.
 struct S3Signature: Sendable, Decodable {
+    /// The `Authorization` header value to send to S3.
     let authorization: String
+    /// The `x-amz-date` header value to send to S3.
     let date: String
 
+    /// Maps the Swift names to the wire's `s3Authorization` and `xamzDate`.
     enum CodingKeys: String, CodingKey {
+        /// The wire name of `authorization`.
         case authorization = "s3Authorization"
+        /// The wire name of `date`.
         case date = "xamzDate"
     }
 }
@@ -315,11 +383,16 @@ typealias S3Signer = @Sendable (S3SigningRequest) async throws -> S3Signature
 /// The file being uploaded, and what was measured of it before anything went
 /// out.
 struct Original {
+    /// The local file whose bytes are sent.
     let file: URL
+    /// The name it is uploaded under.
     let name: String
+    /// Its size in bytes, which decides between one post and parts.
     let size: Int64
+    /// Its MD5 digest as hex.
     let md5: String
 
+    /// Reads the file once to compute its MD5 and size.
     static func measure(_ file: URL, name: String) throws -> Original {
         let (md5, size) = try Digests.md5(ofFile: file)
         return Original(file: file, name: name, size: size, md5: md5)
@@ -333,14 +406,19 @@ struct Original {
 struct UploadSlot: Decodable, Sendable {
     /// An object PUT, signed by the service.
     struct Object: Sendable {
+        /// Where the PUT goes.
         let url: URL
+        /// The `Authorization` header value for the PUT.
         let authorization: String
+        /// The `x-amz-date` value, when the answer had one.
         let date: String?
     }
 
     /// A signed form POST, and where its parts go.
     struct Form: Sendable {
+        /// The URL a whole file is posted to.
         let url: URL
+        /// The URL the parts of a large file are posted to, when the server gave one.
         let partURL: URL?
 
         /// The same form on the configured server's own scheme, host and port,
@@ -349,10 +427,12 @@ struct UploadSlot: Decodable, Sendable {
         /// seen to name its internal port here, which no client can reach.
         func moved(to server: FormServer?) -> Form {
             guard let server else { return self }
+
             return Form(url: url.moved(onto: server.host), partURL: partURL.map { $0.moved(onto: server.host) })
         }
     }
 
+    /// The signed PUT target, present only when the answer carried a URL and an authorization.
     let object: Object?
     /// The S3 object the bytes are for, signed or not: a multipart upload
     /// needs it even where the answer carries no signature for a single PUT.
@@ -361,54 +441,73 @@ struct UploadSlot: Decodable, Sendable {
     let apiServer: String?
     /// Opaque, and handed back to `file/s3/auth` as it came.
     let fileServer: WireEcho?
+    /// The form to post, present when the answer named a full upload URL.
     let form: Form?
+    /// The name the server will store the file under, when it gave one.
     let innerName: String?
 
+    /// The keys of the answer that are read.
     private enum Keys: String, CodingKey {
         // `s3Url` is the digests' handwriting apply's spelling of `url`.
-        case url, s3Url, s3Authorization, xamzDate, xAmzDate, fullUploadUrl, partUploadUrl, innerName, apiServer, fileServer
+        case url, s3Url, s3Authorization, xamzDate, xAmzDate, fullUploadUrl, partUploadUrl, innerName, apiServer,
+            fileServer
     }
 
+    /// Reads whichever spellings of the fields the answer used. Missing or empty fields become `nil`.
     init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: Keys.self)
         func text(_ key: Keys) -> String? {
-            guard let value = try? container.decodeIfPresent(String.self, forKey: key), !value.isEmpty else { return nil }
+            guard let value = try? container.decodeIfPresent(String.self, forKey: key), !value.isEmpty else {
+                return nil
+            }
+
             return value
         }
         func url(_ key: Keys) -> URL? { text(key).flatMap(URL.init(string:)) }
+
         if let target = url(.url) ?? url(.s3Url), let authorization = text(.s3Authorization) {
             object = Object(url: target, authorization: authorization, date: text(.xamzDate) ?? text(.xAmzDate))
         } else {
             object = nil
         }
+
         form = url(.fullUploadUrl).map { Form(url: $0, partURL: url(.partUploadUrl)) }
         objectURL = url(.url) ?? url(.s3Url)
+
         switch try? container.decodeIfPresent(WireEcho.self, forKey: .apiServer) {
         case .number(let number): apiServer = String(number)
         case .text(let text): apiServer = text
         case nil: apiServer = nil
         }
+
         fileServer = try? container.decodeIfPresent(WireEcho.self, forKey: .fileServer)
         innerName = text(.innerName)
     }
 }
 
+/// A form upload's answer: the stored name and the MD5 the server computed, either of which may be null.
 private struct FormAnswer: Decodable {
+    /// The name the server stored the file under.
     let innerName: String?
+    /// The MD5 the server computed for the whole file.
     let md5: String?
 }
 
+/// A part upload's answer.
 private struct PartAnswer: Decodable {
+    /// The MD5 the server computed for that part.
     let chunkMd5: String?
 }
 
+/// Rewriting a URL onto the configured server.
 extension URL {
     /// The same URL on `host`'s scheme, host and port: the path and the signed
     /// query are the server's, the address is the one this client was given.
     func moved(onto host: URL) -> URL {
         guard var parts = URLComponents(url: self, resolvingAgainstBaseURL: false),
-              let target = URLComponents(url: host, resolvingAgainstBaseURL: false)
+            let target = URLComponents(url: host, resolvingAgainstBaseURL: false)
         else { return self }
+
         parts.scheme = target.scheme
         parts.host = target.host
         parts.port = target.port

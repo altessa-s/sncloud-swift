@@ -7,6 +7,7 @@ import Foundation
 /// The network abstraction: it lets the client be run in tests without a
 /// server.
 public protocol SNTransporting: Sendable {
+    /// Send a request and return the whole body, held in memory, with the HTTP response.
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse)
 
     /// Download the body into a temporary file, refused the moment it runs past
@@ -31,19 +32,22 @@ public protocol SNTransporting: Sendable {
     ) async throws -> (Data, HTTPURLResponse)
 }
 
-public extension SNTransporting {
+/// Default implementations of the file transfers on top of `send`, for transports that only implement that.
+extension SNTransporting {
     /// The default buffers the reply through `send` and checks its size before
     /// writing the temporary file. The streaming transport checks as bytes arrive.
-    func download(
+    public func download(
         _ request: URLRequest,
         limitBytes: Int64,
         onProgress: @escaping TransferProgress
     ) async throws -> (URL, HTTPURLResponse) {
         let (data, response) = try await send(request)
         let ceiling = DownloadCeiling(limitBytes: limitBytes)
+
         if let refusal = ceiling.refusal(written: Int64(data.count), expected: response.expectedContentLength) {
             throw refusal
         }
+
         let url = try ScratchFile.write(data)
         onProgress(Int64(data.count), Int64(data.count))
         return (url, response)
@@ -53,7 +57,7 @@ public extension SNTransporting {
     /// finds the bytes where it already looks for them — in `httpBody`. The
     /// production transport overrides this so real documents never take this
     /// path.
-    func upload(
+    public func upload(
         _ request: URLRequest,
         fromFile file: URL,
         onProgress: @escaping TransferProgress
@@ -67,9 +71,12 @@ public extension SNTransporting {
     }
 }
 
+/// The production transport, built on `URLSession` with the cache and cookie store switched off.
 public struct SNURLSessionTransport: SNTransporting {
+    /// The session the small requests run on.
     let session: URLSession
 
+    /// Creates a transport that sends its requests on `session`.
     public init(session: URLSession = requests) {
         self.session = session
     }
@@ -117,6 +124,7 @@ public struct SNURLSessionTransport: SNTransporting {
     /// upload replies. An oversized declared length is refused at the headers.
     public static let bodyLimit = 32 * 1024 * 1024
 
+    /// Sends a request on the shared session and returns the body, capped at `bodyLimit` bytes.
     public func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         do {
             SNWireLog.sent(request)
@@ -137,12 +145,14 @@ public struct SNURLSessionTransport: SNTransporting {
     /// reports out. Progress reaches only a session delegate, so sharing one
     /// session is the only way to have both the reports and one pool.
     private static let router = DownloadRouter()
+    /// The shared session for downloads, limited to `maximumConnectionsPerHost` connections per host.
     static let downloads: URLSession = {
         let configuration = isolated(.default)
         configuration.httpMaximumConnectionsPerHost = maximumConnectionsPerHost
         return URLSession(configuration: configuration, delegate: router, delegateQueue: nil)
     }()
 
+    /// Streams the body into a temporary file through the shared download session, refusing it past `limitBytes`.
     public func download(
         _ request: URLRequest,
         limitBytes: Int64,
@@ -182,15 +192,18 @@ public struct SNURLSessionTransport: SNTransporting {
             delegate: sender,
             delegateQueue: nil
         )
+
         defer { session.finishTasksAndInvalidate() }
 
         do {
             SNWireLog.sent(request)
             let (data, response) = try await sender.run(request, fromFile: file, in: session)
+
             guard data.count <= Self.bodyLimit else {
                 SNWireLog.received(response, body: nil, for: request)
                 throw SNError.oversizedResponse(bytes: data.count, limit: Self.bodyLimit)
             }
+
             SNWireLog.received(response, body: data, for: request)
             return (data, response)
         } catch let error as URLError {

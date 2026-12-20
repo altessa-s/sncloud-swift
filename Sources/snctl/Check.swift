@@ -13,22 +13,32 @@ import SNCloud
 /// folder of its own under `/INBOX`, named for the time, and is deleted at the
 /// end — a failure in the middle can leave it behind, and the last lines say so.
 struct Check {
+    /// The commands, which hold the session and build the clients.
     let commands: Commands
+    /// True when `--write` was given, enabling the steps that create and delete data.
     let write: Bool
+    /// True when `--digests` was given, adding the digest steps to the write run.
     var digests = false
 
+    /// The device API client.
     var device: SNDeviceClient { commands.device }
+    /// The web API client.
     var web: SNClient { commands.web }
+    /// The to-do client.
     var todo: SNTaskClient { commands.todo }
+    /// The digest client.
     var digest: SNDigestClient { commands.digest }
 
+    /// Runs every step in turn and exits with failure if any step failed. Exits at once when not logged in.
     func run() async throws {
         let report = Report()
         func step(_ name: String, _ body: () async throws -> String) async {
             await report.step(name, body)
         }
 
-        guard try await commands.session.isLoggedIn else { SNCtl.fail("not logged in: run `snctl login <account>` first") }
+        guard try await commands.session.isLoggedIn else {
+            SNCtl.fail("not logged in: run `snctl login <account>` first")
+        }
 
         var tree: [SNDeviceEntry] = []
         await step("device: space usage") {
@@ -39,21 +49,31 @@ struct Check {
             tree = try await device.list(path: "/", recursive: true)
             return "\(tree.count) entries, \(tree.filter(\.isFolder).count) folders"
         }
-        let sample = tree.filter { !$0.isFolder && ($0.size ?? .max) <= 5_000_000 }.min { ($0.size ?? 0) < ($1.size ?? 0) }
+        let sample = tree.filter { !$0.isFolder && ($0.size ?? .max) <= 5_000_000 }.min {
+            ($0.size ?? 0) < ($1.size ?? 0)
+        }
+
         if let sample {
             await step("device: stat by path") {
-                guard let found = try await device.entry(atPath: "/" + sample.path) else { throw CheckFailure("not found by its own path") }
+                guard let found = try await device.entry(atPath: "/" + sample.path) else {
+                    throw CheckFailure("not found by its own path")
+                }
+
                 guard found.id == sample.id else { throw CheckFailure("found \(found.id), listed as \(sample.id)") }
+
                 return "/\(found.path)"
             }
             await step("device: download and hash check") {
                 let file = try await device.download(sample.id)
+
                 defer { try? FileManager.default.removeItem(at: file) }
+
                 return "\(commands.bytes(sample.size ?? 0)) of /\(sample.path)"
             }
         } else {
             print("SKIP  device: stat and download — no file of 5 MB or less in the account")
         }
+
         await step("web: user") {
             let user = try await web.user()
             return user.email ?? user.name ?? "id \(user.id.map(String.init) ?? "?")"
@@ -68,11 +88,16 @@ struct Check {
             return "\(folders.count): \(folders.prefix(8).map(\.name).joined(separator: ", "))"
         }
         await step("web: recycle bin") { "\(try await web.recycleBin().count) entries" }
-        if let note = tree.filter({ !$0.isFolder && $0.name.lowercased().hasSuffix(".note") && ($0.size ?? .max) <= 5_000_000 })
-            .min(by: { ($0.size ?? 0) < ($1.size ?? 0) }) {
+
+        if let note = tree.filter({
+            !$0.isFolder && $0.name.lowercased().hasSuffix(".note") && ($0.size ?? .max) <= 5_000_000
+        })
+        .min(by: { ($0.size ?? 0) < ($1.size ?? 0) }) {
             await step("web: note as PNG pages") {
                 let pages = try await web.pngs(ofNote: note.id)
+
                 defer { for page in pages { try? FileManager.default.removeItem(at: page) } }
+
                 return "\(pages.count) pages of /\(note.path)"
             }
         } else {
@@ -94,25 +119,35 @@ struct Check {
             withHandwriting = all.first { $0.handwritingInnerName != nil }
             return "\(all.count)"
         }
+
         if let withHandwriting {
             await step("digest: a handwritten comment downloads, MD5 checked") {
-                guard let file = try await digest.handwriting(of: withHandwriting) else { throw CheckFailure("no file") }
+                guard let file = try await digest.handwriting(of: withHandwriting) else {
+                    throw CheckFailure("no file")
+                }
+
                 defer { try? FileManager.default.removeItem(at: file) }
+
                 let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int) ?? 0
                 return "\(size) bytes of \(withHandwriting.handwritingName ?? "?")"
             }
         }
+
         await step("digest: fingerprints") { "\(try await digest.fingerprints().count)" }
         await step("digest: tags") { "\(try await digest.tags().count)" }
 
         if write {
             await writeChecks(report)
             await writeOrganizerChecks(report)
+
             if digests { await writeDigestChecks(report) }
         } else {
+
             print("(read-only; `snctl check --write` also uploads, downloads and deletes in a folder of its own)")
         }
+
         print(report.failures == 0 ? "all passed" : "\(report.failures) failed")
+
         if report.failures > 0 { exit(2) }
     }
 
@@ -133,6 +168,7 @@ struct Check {
             folderID = entry.id
             return "id \(entry.id)"
         }
+
         for (name, size) in [("small.bin", 1024), ("large.bin", 9 * 1024 * 1024 + 123)] {
             let path = "\(folder)/\(name)"
             let bytes = Data((0..<size).map { _ in UInt8.random(in: 0...255) })
@@ -140,26 +176,37 @@ struct Check {
             await counting("device: upload \(name) (\(size > 8 * 1024 * 1024 ? "multipart" : "one PUT"))") {
                 let entry = try await device.upload(bytes, toPath: path)
                 made.append(entry.id)
+
                 guard entry.contentHash == nil || entry.contentHash == md5 else {
                     throw CheckFailure("the service answered hash \(entry.contentHash ?? "-"), the file's is \(md5)")
                 }
+
                 return "id \(entry.id)"
             }
             await counting("device: download \(name) and compare") {
-                guard let entry = try await device.entry(atPath: path) else { throw CheckFailure("not found after upload") }
+                guard let entry = try await device.entry(atPath: path) else {
+                    throw CheckFailure("not found after upload")
+                }
+
                 let file = try await device.download(entry.id)
+
                 defer { try? FileManager.default.removeItem(at: file) }
+
                 guard try Data(contentsOf: file) == bytes else { throw CheckFailure("the bytes came back different") }
+
                 return "\(commands.bytes(Int64(size))) identical"
             }
         }
+
         if let folderID { await recycleChecks(report, folder: folder, folderID: folderID) }
+
         for id in made {
             await counting("device: delete file \(id)") {
                 try await device.delete(id)
                 return ""
             }
         }
+
         if let folderID {
             await counting("device: delete \(folder)") {
                 try await device.delete(folderID)
@@ -167,7 +214,9 @@ struct Check {
             }
         }
 
-        if report.failures > before { print("(check \(folder) on the account: something there may have been left behind)") }
+        if report.failures > before {
+            print("(check \(folder) on the account: something there may have been left behind)")
+        }
     }
 }
 
@@ -175,6 +224,7 @@ struct Check {
 final class Report {
     private(set) var failures = 0
 
+    /// Runs one step, prints PASS or FAIL with its detail or error, and counts failures.
     func step(_ name: String, _ body: () async throws -> String) async {
         do {
             let detail = try await body()
@@ -186,7 +236,10 @@ final class Report {
     }
 }
 
+/// The error a step throws when its own check does not hold.
 struct CheckFailure: Error, CustomStringConvertible {
+    /// The message printed after FAIL.
     let description: String
+    /// Creates a failure with the given message.
     init(_ description: String) { self.description = description }
 }

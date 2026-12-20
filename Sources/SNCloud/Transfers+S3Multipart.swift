@@ -27,22 +27,28 @@ extension Transfers {
     ) async throws {
         let transport = channel.transport
         let initiate = try await signer(S3SigningRequest(method: "POST", params: ["uploads": ""], key: key, body: nil))
-        var start = Self.s3Request(objectURL, query: [URLQueryItem(name: "uploads", value: nil)], method: "POST", signed: initiate)
+        var start = Self.s3Request(
+            objectURL, query: [URLQueryItem(name: "uploads", value: nil)], method: "POST", signed: initiate)
         start.httpBody = Data()
         start.setValue("0", forHTTPHeaderField: "Content-Length")
         // A change, not a read: an initiation whose answer was lost has made an
         // upload, and asking again makes a second one nobody will finish.
-        let started = try await withRetry(policy: channel.policy, sleeper: channel.sleeper, retrying: channel.policy.shouldRetryChange) {
+        let started = try await withRetry(
+            policy: channel.policy, sleeper: channel.sleeper, retrying: channel.policy.shouldRetryChange
+        ) {
             let (data, response) = try await transport.send(start)
             try Self.storageAccepted(response, url: objectURL)
             return data
         }
+
         guard let uploadID = Self.xmlValue("UploadId", in: started) else {
             throw SNError.malformedResponse("S3 named no upload: \(SNError.shape(of: started))")
         }
+
         do {
             try await uploadParts(
-                original, to: S3Upload(objectURL: objectURL, key: key, uploadID: uploadID), signer: signer, onProgress: onProgress
+                original, to: S3Upload(objectURL: objectURL, key: key, uploadID: uploadID), signer: signer,
+                onProgress: onProgress
             )
         } catch {
             // Parts S3 holds for an upload nobody completes are stored, and
@@ -68,6 +74,7 @@ extension Transfers {
 
         var parts: [(number: Int, etag: String)] = []
         let count = Int((original.size + Self.chunkSize - 1) / Self.chunkSize)
+
         for index in 0..<count {
             let number = index + 1
             let offset = Int64(index) * Self.chunkSize
@@ -76,30 +83,39 @@ extension Transfers {
                 URLQueryItem(name: "partNumber", value: String(number)),
                 URLQueryItem(name: "uploadId", value: uploadID),
             ]
-            let signed = try await signer(S3SigningRequest(
-                method: "PUT", params: ["partNumber": String(number), "uploadId": uploadID], key: key, body: nil
-            ))
+            let signed = try await signer(
+                S3SigningRequest(
+                    method: "PUT", params: ["partNumber": String(number), "uploadId": uploadID], key: key, body: nil
+                ))
             let request = Self.s3Request(objectURL, query: query, method: "PUT", signed: signed)
             let slice = try ScratchFile.slice(of: original.file, offset: offset, length: length)
+
             defer { try? FileManager.default.removeItem(at: slice) }
-            let etag = try await withRetry(policy: channel.policy, sleeper: channel.sleeper, retrying: channel.policy.shouldRetry) {
+
+            let etag = try await withRetry(
+                policy: channel.policy, sleeper: channel.sleeper, retrying: channel.policy.shouldRetry
+            ) {
                 let (_, response) = try await transport.upload(request, fromFile: slice) { sent, _ in
                     onProgress(offset + min(sent, length), original.size)
                 }
                 try Self.storageAccepted(response, url: objectURL)
+
                 guard let etag = response.value(forHTTPHeaderField: "ETag"), !etag.isEmpty else {
                     throw SNError.malformedResponse("S3 answered part \(number) with no ETag")
                 }
+
                 return etag
             }
             parts.append((number, etag))
         }
 
         // Bare XML, no declaration and no namespace, as the official app sends it.
-        let xml = "<CompleteMultipartUpload>"
+        let xml =
+            "<CompleteMultipartUpload>"
             + parts.map { "<Part><PartNumber>\($0.number)</PartNumber><ETag>\($0.etag)</ETag></Part>" }.joined()
             + "</CompleteMultipartUpload>"
-        let finish = try await signer(S3SigningRequest(method: "POST", params: ["uploadId": uploadID], key: key, body: xml))
+        let finish = try await signer(
+            S3SigningRequest(method: "POST", params: ["uploadId": uploadID], key: key, body: xml))
         var complete = Self.s3Request(
             objectURL, query: [URLQueryItem(name: "uploadId", value: uploadID)], method: "POST", signed: finish
         )
@@ -109,9 +125,11 @@ extension Transfers {
         // the answer, and completing twice is an error of its own.
         let (answer, response) = try await transport.send(complete)
         try Self.storageAccepted(response, url: objectURL)
+
         // S3 is known to answer a completion 200 and put the failure in the body.
         if Self.xmlValue("Code", in: answer) != nil || String(decoding: answer, as: UTF8.self).contains("<Error>") {
-            throw SNError.rejected(code: Self.xmlValue("Code", in: answer) ?? "S3", message: Self.xmlValue("Message", in: answer) ?? "")
+            throw SNError.rejected(
+                code: Self.xmlValue("Code", in: answer) ?? "S3", message: Self.xmlValue("Message", in: answer) ?? "")
         }
     }
 
@@ -119,7 +137,8 @@ extension Transfers {
     /// logged.
     private func abort(_ objectURL: URL, key: String, uploadID: String, signer: S3Signer) async {
         do {
-            let signed = try await signer(S3SigningRequest(method: "DELETE", params: ["uploadId": uploadID], key: key, body: nil))
+            let signed = try await signer(
+                S3SigningRequest(method: "DELETE", params: ["uploadId": uploadID], key: key, body: nil))
             let request = Self.s3Request(
                 objectURL, query: [URLQueryItem(name: "uploadId", value: uploadID)], method: "DELETE", signed: signed
             )
@@ -131,7 +150,8 @@ extension Transfers {
     }
 
     /// A request to S3 with the signature the service made for it.
-    private static func s3Request(_ url: URL, query: [URLQueryItem], method: String, signed: S3Signature) -> URLRequest {
+    private static func s3Request(_ url: URL, query: [URLQueryItem], method: String, signed: S3Signature) -> URLRequest
+    {
         var parts = URLComponents(url: url, resolvingAgainstBaseURL: false)
         parts?.queryItems = query
         var request = SNRequest.to(parts?.url ?? url, method: method)
@@ -145,9 +165,11 @@ extension Transfers {
     /// S3 answer is read for. Not an XML parser, and not meant to be one.
     static func xmlValue(_ name: String, in data: Data) -> String? {
         let text = String(decoding: data, as: UTF8.self)
+
         guard let open = text.range(of: "<\(name)>"),
-              let close = text.range(of: "</\(name)>", range: open.upperBound..<text.endIndex)
+            let close = text.range(of: "</\(name)>", range: open.upperBound..<text.endIndex)
         else { return nil }
+
         return String(text[open.upperBound..<close.lowerBound])
     }
 
@@ -155,7 +177,10 @@ extension Transfers {
 
 /// An upload S3 has started: the object, its key, and the identifier S3 gave it.
 private struct S3Upload {
+    /// The address of the object being assembled, which every part request is built on.
     let objectURL: URL
+    /// The key S3 files the object under, also sent to the signing call.
     let key: String
+    /// The identifier S3 gave the upload, sent with every part.
     let uploadID: String
 }

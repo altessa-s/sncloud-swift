@@ -10,11 +10,16 @@ import Foundation
 /// MD5 of the title and the time when the client names none, keeps whatever
 /// the client names otherwise, and the default list of every account is `"1"`.
 public struct SNTaskList: Sendable, Equatable, Identifiable {
+    /// The list's identifier, kept as the service sends it.
     public let id: String
+    /// The list's name as the tablet shows it.
     public let title: String
+    /// When the list was last changed; `nil` when the service sent no time.
     public let modified: Date?
+    /// When the list was created; `nil` when the service sent no time.
     public let created: Date?
 
+    /// Creates a list value; the times default to `nil`.
     public init(id: String, title: String, modified: Date? = nil, created: Date? = nil) {
         self.id = id
         self.title = title
@@ -23,11 +28,15 @@ public struct SNTaskList: Sendable, Equatable, Identifiable {
     }
 }
 
+/// Decoding of a list row, with times read from milliseconds.
 extension SNTaskList: Decodable {
+    /// The service's field names for a list row.
     private enum Keys: String, CodingKey {
+        /// The fields of a list row.
         case taskListId, title, lastModified, createTime
     }
 
+    /// Reads a list row; a missing title becomes an empty string.
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: Keys.self)
         id = try container.decode(String.self, forKey: .taskListId)
@@ -48,13 +57,17 @@ public struct SNTask: Sendable, Equatable, Identifiable {
     public var id: String
     /// The list it is in. `nil` leaves it outside any — the service allows it.
     public var listID: String?
+    /// What the task says, shown as its name in the to-do app.
     public var title: String
+    /// The longer note under the title. `nil` is sent as an empty string.
     public var detail: String?
     /// `status` is `completed`; anything else — `needsAction`, or nothing — is
     /// not. Read from the status only: one client has seen a completion time on
     /// tasks that were not complete.
     public var isCompleted: Bool
+    /// When the task is due. `nil` is sent as `0`, which the service reads as no due time.
     public var due: Date?
+    /// When the task was completed, as the service recorded it.
     public var completed: Date?
     /// When it was last changed, by whoever changed it. Set by the client on
     /// each create and update, as the service expects.
@@ -62,6 +75,7 @@ public struct SNTask: Sendable, Equatable, Identifiable {
     /// An RFC 5545 recurrence rule, as the service's own schema describes it.
     /// `nil` makes a recurring task a plain one on update.
     public var recurrence: String?
+    /// Whether the tablet rings a reminder for the task; sent as `Y` or `N`.
     public var isReminderOn: Bool
     /// The service's own word for it; which values it takes is not on record.
     public var importance: String?
@@ -76,6 +90,7 @@ public struct SNTask: Sendable, Equatable, Identifiable {
     /// does not write them, and its create cannot make one.
     public var occurrences: [SNTaskOccurrence]
 
+    /// Creates a task; every field has a default except the title.
     public init(
         id: String = "",
         listID: String? = nil,
@@ -114,15 +129,24 @@ public struct SNTask: Sendable, Equatable, Identifiable {
 /// each was last moved. Opaque to this package, and kept so that an update does
 /// not lose them.
 public struct SNTaskOrder: Sendable, Equatable {
+    /// Position among the open tasks of the task's list.
     public var sort: Int?
+    /// Position among the completed tasks of the task's list.
     public var sortCompleted: Int?
+    /// Position among the tasks of the planner view.
     public var plannerSort: Int?
+    /// Position among the open tasks of the "all" view.
     public var allSort: Int?
+    /// Position among the completed tasks of the "all" view.
     public var allSortCompleted: Int?
+    /// When `sort` was last moved, in milliseconds.
     public var sortTime: Int64?
+    /// When `plannerSort` was last moved, in milliseconds.
     public var plannerSortTime: Int64?
+    /// When `allSort` was last moved, in milliseconds.
     public var allSortTime: Int64?
 
+    /// Creates an order from the eight positions and times; all default to `nil`.
     public init(
         sort: Int? = nil,
         sortCompleted: Int? = nil,
@@ -146,13 +170,19 @@ public struct SNTaskOrder: Sendable, Equatable {
 
 /// The task's fields under the service's names. `planerSort` is its spelling.
 enum TaskKeys: String, CodingKey {
+    /// The identifiers, text, status, times and flags of a task.
     case taskId, taskListId, title, detail, status, dueTime, completedTime, lastModified
+    /// The recurrence rule, the reminder flag, the importance, the links and the deletion mark.
     case recurrence, isReminderOn, importance, links, isDeleted
+    /// The order fields; the planner ones use the service's `planer` spelling.
     case sort, sortCompleted, planerSort, allSort, allSortCompleted, sortTime, planerSortTime, allSortTime
+    /// The id of a recurring task and the list of its occurrences.
     case recurrenceId, scheduleRecurTask
 }
 
+/// Decoding of a task row; unknown or malformed fields fall back to empty values.
 extension SNTask: Decodable {
+    /// Reads a task row, dropping occurrences the service marks as deleted.
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: TaskKeys.self)
         id = try container.decodeIfPresent(String.self, forKey: .taskId) ?? ""
@@ -172,10 +202,13 @@ extension SNTask: Decodable {
         occurrences = (rows ?? []).filter { !$0.deleted }.map(\.value)
     }
 
+    /// The `status` value of a completed task.
     static let completedStatus = "completed"
+    /// The `status` value of a task that is still open.
     static let openStatus = "needsAction"
 }
 
+/// Reading the order fields from a task or occurrence row.
 extension SNTaskOrder {
     /// The order fields, from a task's row or an occurrence's.
     init(_ container: KeyedDecodingContainer<TaskKeys>) {
@@ -196,16 +229,24 @@ extension SNTaskOrder {
 /// One occurrence of a recurring task that has a state of its own: its due
 /// time, whether it is done, and where it sits.
 public struct SNTaskOccurrence: Sendable, Equatable, Identifiable {
+    /// The occurrence's own identifier, not the recurring task's.
     public let id: String
     /// The recurring task it is an occurrence of.
     public let taskID: String
+    /// The list the occurrence belongs to, when the row names one.
     public let listID: String?
+    /// Whether this occurrence is done while the recurring rule goes on.
     public let isCompleted: Bool
+    /// When this occurrence is due.
     public let due: Date?
+    /// When this occurrence was completed.
     public let completed: Date?
+    /// When this occurrence was last changed.
     public let modified: Date?
+    /// The occurrence's positions in the tablet's views.
     public let order: SNTaskOrder
 
+    /// Creates an occurrence from the recurring task's identifier and its own state.
     public init(
         id: String,
         taskID: String,
@@ -227,6 +268,7 @@ public struct SNTaskOccurrence: Sendable, Equatable, Identifiable {
     }
 }
 
+/// Decoding of an occurrence row.
 extension SNTaskOccurrence: Decodable {
     /// `ScheduleRecurTaskDO`: the occurrence's own `taskId`, and the recurring
     /// task's as `recurrenceId`.
@@ -246,12 +288,17 @@ extension SNTaskOccurrence: Decodable {
 /// A task as the service takes it, whole: every field the update overwrites is
 /// sent, and the times go as milliseconds.
 struct TaskBody: Encodable {
+    /// The task to send.
     let task: SNTask
+    /// The change time stamped on the request, in milliseconds.
     let lastModified: Int64
 
+    /// Writes every field of the task, dropping `taskId` while the id is empty.
     func encode(to encoder: any Encoder) throws {
         var container = encoder.container(keyedBy: TaskKeys.self)
+
         if !task.id.isEmpty { try container.encode(task.id, forKey: .taskId) }
+
         try container.encodeIfPresent(task.listID, forKey: .taskListId)
         try container.encode(task.title, forKey: .title)
         try container.encode(task.detail ?? "", forKey: .detail)

@@ -35,11 +35,16 @@ import Synchronization
 /// as the web page does, without that header, so its changes are announced
 /// back like anybody else's.
 public struct SNChangeFeed: Sendable {
+    /// The signed-in session that supplies the token and the socket host.
     let session: SNSession
+    /// Opens the WebSocket; replaced by a fake in tests.
     let connector: any SNWebSocketConnecting
+    /// Pauses between heartbeats; replaced by a fake in tests.
     let sleeper: any SNSleeping
+    /// Times the 30 second wait for the Engine.IO open frame; separate so tests can drive it alone.
     let openSleeper: any SNSleeping
 
+    /// Creates a feed for `session` that connects with `connector` and waits with `sleeper`.
     public init(
         session: SNSession,
         connector: any SNWebSocketConnecting = SNURLSessionWebSocketConnector(),
@@ -51,7 +56,9 @@ public struct SNChangeFeed: Sendable {
         openSleeper = SNSystemSleeper()
     }
 
-    init(session: SNSession, connector: any SNWebSocketConnecting, sleeper: any SNSleeping, openSleeper: any SNSleeping) {
+    /// Creates a feed with a separate sleeper for the open-frame watchdog, so tests can control it.
+    init(session: SNSession, connector: any SNWebSocketConnecting, sleeper: any SNSleeping, openSleeper: any SNSleeping)
+    {
         self.session = session
         self.connector = connector
         self.sleeper = sleeper
@@ -69,7 +76,8 @@ public struct SNChangeFeed: Sendable {
     /// open it again; to stay correct, list again over REST on every `.connected`,
     /// including a marker emitted when the 256-event buffer overflows.
     public func changes() -> AsyncThrowingStream<SNChange, any Error> {
-        let (stream, continuation) = AsyncThrowingStream<SNChange, any Error>.makeStream(bufferingPolicy: .bufferingNewest(256))
+        let (stream, continuation) = AsyncThrowingStream<SNChange, any Error>.makeStream(
+            bufferingPolicy: .bufferingNewest(256))
         let task = Task { [self] in
             do {
                 try await run(continuation)
@@ -90,11 +98,14 @@ public struct SNChangeFeed: Sendable {
         return try await url(token: token, type: type, random: random)
     }
 
+    /// Builds the socket URL from already fetched credentials, signing the handshake query.
     private func url(token: String, type: String, random: String) async throws -> URL {
         let host = await session.endpoints.socketHost
+
         guard var parts = URLComponents(url: host, resolvingAgainstBaseURL: false) else {
             throw SNError.malformedResponse("not a socket host: \(host)")
         }
+
         parts.scheme = parts.scheme?.lowercased() == "http" ? "ws" : "wss"
         parts.path = "/socket.io/"
         parts.queryItems = [
@@ -108,7 +119,9 @@ public struct SNChangeFeed: Sendable {
         // `+` stays literal in a query; the token and the signature have none,
         // but a server that read it as a space would refuse the signature.
         parts.percentEncodedQuery = parts.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+
         guard let url = parts.url else { throw SNError.malformedResponse("no socket URL for \(host)") }
+
         return url
     }
 
@@ -121,8 +134,11 @@ public struct SNChangeFeed: Sendable {
         return mac.base64EncodedString().filter { $0.isASCII && ($0.isLetter || $0.isNumber) }
     }
 
+    /// The key the official app uses to sign the handshake.
     static let signingKey = "K+5xFzxbnB1iSZWqmu3Etw=="
 
+    /// Runs one connection: connects, reads frames into `continuation` and cleans up. Throws why the connection
+    /// ended, if it did.
     private func run(_ continuation: AsyncThrowingStream<SNChange, any Error>.Continuation) async throws {
         let (token, type, random) = try await session.socketCredentials()
         let address = try await url(token: token, type: type, random: random)
@@ -133,9 +149,12 @@ public struct SNChangeFeed: Sendable {
             do {
                 try await openSleeper.sleep(for: .seconds(30))
                 try Task.checkCancellation()
+
                 if heartbeat.expireOpening() { await socket.close() }
-            } catch { /* The open frame or cleanup cancelled the watchdog. */ }
+            } catch {  // The open frame or cleanup cancelled the watchdog.
+            }
         }
+
         do {
             // A read waiting on the socket does not notice its task being
             // cancelled; closing the socket is what wakes it.
@@ -147,15 +166,19 @@ public struct SNChangeFeed: Sendable {
         } catch {
             heartbeat.stop()
             await socket.close()
+
             // The token the server turned away is dropped, as a REST call
             // drops one — that one, not whatever the store holds by now.
             if let refusal = error as? SNError, refusal.meansSessionIsGone {
                 await session.invalidate(token)
             }
+
             throw heartbeat.failure ?? error
         }
+
         heartbeat.stop()
         await socket.close()
+
         // A connection the heartbeat gave up on — no frame for too long, or a
         // ping that could not be sent — ends with why, not as a quiet close.
         if let failure = heartbeat.failure { throw failure }
@@ -169,17 +192,21 @@ public struct SNChangeFeed: Sendable {
     ) async throws {
         var opened = false
         var refreshQueued = false
+
         while let frame = try await socket.receive() {
             try Task.checkCancellation()
             heartbeat.heard()
+
             switch try Self.read(frame) {
             case .open(let interval, let timeout):
                 guard heartbeat.markOpened() else { return }
+
                 heartbeat.start { [sleeper] in
                     await Self.beat(socket, every: interval, allowing: timeout, sleeper: sleeper, heartbeat: heartbeat)
                 }
             case .connected:
                 guard !opened else { continue }
+
                 opened = true
                 Log.supernote.info("change feed: connected")
                 continuation.yield(.connected)
@@ -192,6 +219,7 @@ public struct SNChangeFeed: Sendable {
             case .event(let name, let argument):
                 if let change = try Self.change(event: name, argument: argument) {
                     try await socket.send(Self.packet(event: name, "Received"))
+
                     switch continuation.yield(change) {
                     case .dropped(let dropped):
                         // Replace a marker only when it too was evicted. This
@@ -212,6 +240,7 @@ public struct SNChangeFeed: Sendable {
                 continue
             }
         }
+
         Log.supernote.info("change feed: the connection ended")
     }
 
@@ -234,12 +263,14 @@ public struct SNChangeFeed: Sendable {
         do {
             while !Task.isCancelled {
                 try await sleeper.sleep(for: interval)
+
                 guard heartbeat.silence() <= interval + timeout else {
                     Log.supernote.error("change feed: nothing from the server for too long")
                     heartbeat.fail(SNError.transport(code: URLError.timedOut.rawValue))
                     await socket.close()
                     return
                 }
+
                 try await socket.send("2")
                 try await socket.send(packet(event: "ratta_ping", "ping"))
             }
@@ -247,6 +278,7 @@ public struct SNChangeFeed: Sendable {
             // Stopped: whatever a send in flight threw is the stop, not a
             // failure of the connection.
             guard !Task.isCancelled, !(error is CancellationError) else { return }
+
             heartbeat.fail(error as? SNError ?? SNError.transport(code: URLError.networkConnectionLost.rawValue))
             await socket.close()
         }
@@ -254,11 +286,17 @@ public struct SNChangeFeed: Sendable {
 
     // MARK: - Engine.IO and socket.io, as far as this channel needs them
 
+    /// One decoded Engine.IO or socket.io frame.
     enum Frame: Equatable {
+        /// The Engine.IO open frame, with the heartbeat interval and timeout the server asked for.
         case open(interval: Duration, timeout: Duration)
+        /// The socket.io connect packet.
         case connected
+        /// The server closed the connection.
         case closed
+        /// A socket.io event with its name and its first string argument.
         case event(name: String, argument: String?)
+        /// A frame this channel has no use for, such as a pong or a noop.
         case ignored
     }
 
@@ -267,7 +305,9 @@ public struct SNChangeFeed: Sendable {
     /// packet's is `0` connect, `1` disconnect, `2` event, `4` error.
     static func read(_ frame: String) throws -> Frame {
         guard let engine = frame.first else { return .ignored }
+
         let rest = frame.dropFirst()
+
         switch engine {
         case "0":
             let open = try? JSONDecoder().decode(Open.self, from: Data(rest.utf8))
@@ -279,6 +319,7 @@ public struct SNChangeFeed: Sendable {
             return .closed
         case "4":
             guard let packet = rest.first else { return .ignored }
+
             switch packet {
             case "0": return .connected
             case "1": return .closed
@@ -295,9 +336,10 @@ public struct SNChangeFeed: Sendable {
     /// number this channel never uses.
     private static func event(_ body: String) throws -> Frame {
         guard let start = body.firstIndex(of: "["),
-              let array = try? JSONSerialization.jsonObject(with: Data(body[start...].utf8)) as? [Any],
-              let name = array.first as? String
+            let array = try? JSONSerialization.jsonObject(with: Data(body[start...].utf8)) as? [Any],
+            let name = array.first as? String
         else { throw SNError.malformedResponse("a socket.io event that is not one") }
+
         return .event(name: name, argument: array.dropFirst().first as? String)
     }
 
@@ -312,19 +354,24 @@ public struct SNChangeFeed: Sendable {
     /// heartbeat's answer, a status `"true"`.
     static func change(event name: String, argument: String?) throws -> SNChange? {
         guard [Event.files, Event.tasks, Event.digests].contains(name),
-              let argument, argument.first == "{"
+            let argument, argument.first == "{"
         else { return nil }
+
         let data = Data(argument.utf8)
         let envelope = try? JSONDecoder().decode(Envelope.self, from: data)
         let code = envelope?.code ?? ""
+
         guard code == "200" else {
             let message = envelope?.msg ?? ""
             Log.supernote.error("change feed refused: \(code, .public)")
+
             // The two refusals the server makes on connecting: a token it does
             // not accept, and a signature it does not.
             if message.lowercased().contains("token") { throw SNError.sessionExpired }
+
             throw SNError.rejected(code: code, message: message)
         }
+
         do {
             switch name {
             case Event.files: return .files(try JSONDecoder().decode(Batch<SNFileChange>.self, from: data).data ?? [])
@@ -336,23 +383,35 @@ public struct SNChangeFeed: Sendable {
         }
     }
 
+    /// The socket.io event names the service uses for each kind of announcement.
     enum Event {
+        /// Event name for file and folder changes.
         static let files = "ServerMessage"
+        /// Event name for to-do list changes.
         static let tasks = "to-do"
+        /// Event name for digest changes.
         static let digests = "digest"
     }
 
+    /// The Engine.IO open frame's payload; times are in milliseconds.
     private struct Open: Decodable {
+        /// How often the server expects a ping, in milliseconds.
         let pingInterval: Int?
+        /// How long past that interval the server waits before it counts the connection dead, in milliseconds.
         let pingTimeout: Int?
     }
 
+    /// The status wrapper around every announcement.
     private struct Envelope: Decodable {
+        /// The service's status code; `"200"` means success.
         let code: String?
+        /// The service's message, set when the code is not `"200"`.
         let msg: String?
     }
 
+    /// The announcement's list of changes under `data`.
     private struct Batch<Item: Decodable>: Decodable {
+        /// The changes, absent when the service sends none.
         let data: [Item]?
     }
 }
@@ -375,14 +434,15 @@ public enum SNChange: Sendable {
     case digests([SNDigestChange])
 }
 
-// Equality spelled out rather than synthesised; see `SNError`.
+/// Equality spelled out rather than synthesised; see `SNError`.
 extension SNChange: Equatable {
+    /// Two announcements are equal when they are the same case with equal contents.
     public static func == (lhs: SNChange, rhs: SNChange) -> Bool {
         switch (lhs, rhs) {
         case (.connected, .connected): true
-        case let (.files(left), .files(right)): left == right
-        case let (.tasks(left), .tasks(right)): left == right
-        case let (.digests(left), .digests(right)): left == right
+        case (.files(let left), .files(let right)): left == right
+        case (.tasks(let left), .tasks(let right)): left == right
+        case (.digests(let left), .digests(let right)): left == right
         default: false
         }
     }
@@ -392,62 +452,90 @@ extension SNChange: Equatable {
 /// name. A struct rather than an enum, so that a name the service adds later
 /// still arrives.
 public struct SNChangeKind: RawRepresentable, Hashable, Sendable, Decodable, CustomStringConvertible {
+    /// The service's name for the kind, such as `MODIFYFILE`.
     public let rawValue: String
 
+    /// Creates a kind from the service's name.
     public init(rawValue: String) {
         self.rawValue = rawValue
     }
 
+    /// The same text as `rawValue`, for logs and interpolation.
     public var description: String { rawValue }
 
+    /// Reads the kind from a JSON string, keeping names this library does not know.
     public init(from decoder: any Decoder) throws {
         rawValue = try decoder.singleValueContainer().decode(String.self)
     }
 
-    // Files. `DOWNLOADFILE` is the service's word for a file that arrived.
+    /// A file arrived; `DOWNLOADFILE` is the service's word for it.
     public static let fileAdded = SNChangeKind(rawValue: "DOWNLOADFILE")
+    /// A folder was created.
     public static let folderAdded = SNChangeKind(rawValue: "ADDFOLDER")
+    /// A file's content or properties changed.
     public static let fileModified = SNChangeKind(rawValue: "MODIFYFILE")
+    /// A folder's properties changed.
     public static let folderModified = SNChangeKind(rawValue: "MODIFYFOLDER")
+    /// A file was deleted.
     public static let fileDeleted = SNChangeKind(rawValue: "DELETEFILE")
+    /// A folder was deleted.
     public static let folderDeleted = SNChangeKind(rawValue: "DELETEFOLDER")
+    /// A file was copied.
     public static let fileCopied = SNChangeKind(rawValue: "COPYFILE")
+    /// A folder was copied.
     public static let folderCopied = SNChangeKind(rawValue: "COPYFOLDER")
+    /// A file was moved.
     public static let fileMoved = SNChangeKind(rawValue: "MOVEFILE")
+    /// A folder was moved.
     public static let folderMoved = SNChangeKind(rawValue: "MOVEFOLDER")
     /// Another device holds the sync lock.
     public static let waiting = SNChangeKind(rawValue: "WAITING")
+    /// A device started a sync and holds the lock.
     public static let syncStarted = SNChangeKind(rawValue: "STARTSYNC")
-    // The to-do list: something changed, or the order did.
+    /// Something in the to-do list changed.
     public static let tasksChanged = SNChangeKind(rawValue: "QUERY")
+    /// The order of the to-do list changed.
     public static let tasksSorted = SNChangeKind(rawValue: "SORT")
-    // Digests.
+    /// A digest was added.
     public static let digestAdded = SNChangeKind(rawValue: "ADD_DIGEST")
+    /// A digest was changed.
     public static let digestUpdated = SNChangeKind(rawValue: "UPDATE_DIGEST")
+    /// A digest was deleted.
     public static let digestDeleted = SNChangeKind(rawValue: "DELETE_DIGEST")
 }
 
 /// A change to a file or a folder, as the service announces it.
 public struct SNFileChange: Sendable, Equatable {
+    /// The service's name for what happened, such as `MODIFYFILE`.
     public let kind: SNChangeKind
+    /// `true` when the service marked the subject as a folder, not a file.
     public let isFolder: Bool
+    /// The file or folder the change is about.
     public let id: SNFileID?
     /// A copy's identifier.
     public let newID: SNFileID?
+    /// The name before the change.
     public let name: String?
+    /// The name after a rename or a copy.
     public let newName: String?
+    /// The content's MD5 in lowercase hex.
     public let md5: String?
+    /// Content size in bytes.
     public let size: Int64?
     /// The folder it was in.
     public let folderID: SNFileID?
     /// The folder it went to, for a move or a copy.
     public let destinationID: SNFileID?
+    /// The path before the change.
     public let path: String?
+    /// The path after a move or a copy.
     public let newPath: String?
     /// The device that made the change, as the service names it.
     public let device: String?
+    /// The service's timestamp for the change, when it sent one.
     public let time: Date?
 
+    /// Creates a file change; every field but `kind` has a default for tests and callers.
     public init(
         kind: SNChangeKind,
         isFolder: Bool = false,
@@ -481,12 +569,15 @@ public struct SNFileChange: Sendable, Equatable {
     }
 }
 
+/// Decodes a file announcement; the service's `FOLDE` spelling and numbers sent as text are accepted.
 extension SNFileChange: Decodable {
+    /// The service's JSON keys for a file announcement.
     private enum Keys: String, CodingKey {
         case messageType, equipmentNo, fileType, id, newId, originalName, newName, md5, size
         case directoryId, goDirectoryId, originalPath, newPath, timestamp
     }
 
+    /// Reads a change from the service's JSON, tolerating numbers sent as strings and the other way round.
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: Keys.self)
         kind = SNChangeKind(rawValue: container.text(.messageType) ?? "")
@@ -509,13 +600,21 @@ extension SNFileChange: Decodable {
 
 /// A change to the to-do list.
 public struct SNTaskChange: Sendable, Equatable {
+    /// The service's name for what happened, such as `MODIFYFILE`.
     public let kind: SNChangeKind
+    /// Identifier of the task list the change is in.
     public let listID: String?
+    /// Identifier of the task the change is about; may be absent for list-level changes.
     public let taskID: String?
+    /// The device that made the change, as the service names it.
     public let device: String?
+    /// The service's timestamp for the change, when it sent one.
     public let time: Date?
 
-    public init(kind: SNChangeKind, listID: String? = nil, taskID: String? = nil, device: String? = nil, time: Date? = nil) {
+    /// Creates a to-do change; every field but `kind` defaults to `nil`.
+    public init(
+        kind: SNChangeKind, listID: String? = nil, taskID: String? = nil, device: String? = nil, time: Date? = nil
+    ) {
         self.kind = kind
         self.listID = listID
         self.taskID = taskID
@@ -524,9 +623,12 @@ public struct SNTaskChange: Sendable, Equatable {
     }
 }
 
+/// Decodes a to-do announcement from the service's JSON.
 extension SNTaskChange: Decodable {
+    /// The service's JSON keys for a to-do announcement.
     private enum Keys: String, CodingKey { case messageType, equipmentNo, taskListId, taskId, timestamp }
 
+    /// Reads a change from the service's JSON.
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: Keys.self)
         kind = SNChangeKind(rawValue: container.text(.messageType) ?? "")
@@ -541,23 +643,35 @@ extension SNTaskChange: Decodable {
 public struct SNDigestChange: Sendable, Equatable {
     /// Which of the three changed.
     public struct Item: RawRepresentable, Hashable, Sendable {
+        /// The service's code: `"1"` for a group, `"2"` for a digest, `"3"` for a tag.
         public let rawValue: String
+        /// Creates an item from the service's code.
         public init(rawValue: String) { self.rawValue = rawValue }
 
+        /// The change is to a digest group (code `"1"`).
         public static let group = Item(rawValue: "1")
+        /// The change is to a digest (code `"2"`).
         public static let digest = Item(rawValue: "2")
+        /// The change is to a tag (code `"3"`).
         public static let tag = Item(rawValue: "3")
     }
 
+    /// The service's name for what happened, such as `MODIFYFILE`.
     public let kind: SNChangeKind
+    /// Which of group, digest or tag changed.
     public let item: Item
+    /// The service's numeric identifier of the digest, group or tag.
     public let id: SNDigestID?
     /// The digest's group, by its `uniqueIdentifier`.
     public let groupIdentifier: String?
+    /// The service's stable identifier for the item.
     public let uniqueIdentifier: String?
+    /// The device that made the change, as the service names it.
     public let device: String?
+    /// The service's timestamp for the change, when it sent one.
     public let time: Date?
 
+    /// Creates a change; `kind` and `item` are required.
     public init(
         kind: SNChangeKind,
         item: Item,
@@ -577,11 +691,14 @@ public struct SNDigestChange: Sendable, Equatable {
     }
 }
 
+/// Decodes a digest announcement from the service's JSON.
 extension SNDigestChange: Decodable {
+    /// The service's JSON keys for a digest announcement.
     private enum Keys: String, CodingKey {
         case messageType, dataType, equipmentNo, id, uniqueIdentifier, parentUniqueIdentifier, timestamp
     }
 
+    /// Reads a change from the service's JSON; the item code may arrive as a string or a number.
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: Keys.self)
         kind = SNChangeKind(rawValue: container.text(.messageType) ?? "")
@@ -594,50 +711,66 @@ extension SNDigestChange: Decodable {
     }
 }
 
+/// The heartbeat that keeps the connection alive and detects a dead one.
 extension SNChangeFeed {
     /// The heartbeat's task, held where both the read loop and the cleanup
     /// after it can reach it, with when a frame last arrived and why the
     /// heartbeat gave up, if it did.
     private struct Opening {
+        /// Whether the open frame has arrived.
         var opened = false
+        /// Why the heartbeat gave up, if it did.
         var failure: SNError?
     }
 
+    /// Owns the heartbeat task, the time of the last frame and the failure, all safe to reach from several tasks.
     final class Heartbeat: Sendable {
+        /// The running heartbeat or watchdog task.
         private let task = Mutex<Task<Void, Never>?>(nil)
+        /// When a frame last arrived.
         private let lastHeard = Mutex(ContinuousClock.now)
+        /// State of the opening watchdog.
         private let opening = Mutex(Opening())
 
+        /// Records that the open frame arrived. Returns `false` when the watchdog already failed the connection.
         func markOpened() -> Bool {
             opening.withLock { state in
                 guard state.failure == nil else { return false }
+
                 state.opened = true
                 return true
             }
         }
 
+        /// Fails the connection as timed out if the open frame never arrived. Returns whether it did.
         func expireOpening() -> Bool {
             opening.withLock { state in
                 guard !state.opened, state.failure == nil else { return false }
+
                 state.failure = .transport(code: URLError.timedOut.rawValue)
                 return true
             }
         }
 
+        /// Notes that a frame has just arrived.
         func heard() {
             lastHeard.withLock { $0 = ContinuousClock.now }
         }
 
+        /// How long it has been since the last frame.
         func silence() -> Duration {
             ContinuousClock.now - lastHeard.withLock { $0 }
         }
 
+        /// Records why the heartbeat gave up; the first reason is kept.
         func fail(_ error: SNError) {
             opening.withLock { $0.failure = $0.failure ?? error }
         }
 
+        /// Why the heartbeat gave up, if it did.
         var failure: SNError? { opening.withLock { $0.failure } }
 
+        /// Runs `body` as the heartbeat task, cancelling any earlier one.
         func start(_ body: @escaping @Sendable () async -> Void) {
             let started = Task { await body() }
             task.withLock { held in
@@ -646,6 +779,7 @@ extension SNChangeFeed {
             }
         }
 
+        /// Cancels the heartbeat task.
         func stop() {
             task.withLock { held in
                 held?.cancel()

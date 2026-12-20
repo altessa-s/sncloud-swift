@@ -19,16 +19,23 @@ import Synchronization
 /// one shared session with this router behind it, rather than a session per
 /// download.
 final class DownloadRouter: NSObject, URLSessionDownloadDelegate, Sendable {
+    /// What a waiting download resumes with: the finished file and the HTTP response that came with it.
     private typealias Outcome = CheckedContinuation<(URL, HTTPURLResponse), any Error>
 
+    /// What the router keeps for one running download until it finishes or fails.
     private struct Waiting {
+        /// The size limit that refuses the download once it is exceeded.
         let ceiling: DownloadCeiling
+        /// Called with the bytes written so far and the total expected.
         let onProgress: TransferProgress
+        /// The continuation the caller of `run` is suspended on.
         let outcome: Outcome
     }
 
+    /// The running downloads, keyed by `URLSessionTask.taskIdentifier`.
     private let waiting = Mutex<[Int: Waiting]>([:])
 
+    /// Answers a redirect with the request `followRedirect` allows, which drops credentials that leave the origin.
     func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
@@ -56,6 +63,7 @@ final class DownloadRouter: NSObject, URLSessionDownloadDelegate, Sendable {
                     // Cancellation can run before registration. Only a registered
                     // waiter can rely on the delegate to deliver its cancellation.
                     guard !Task.isCancelled else { return false }
+
                     waiters[task.taskIdentifier] = Waiting(
                         ceiling: ceiling,
                         onProgress: onProgress,
@@ -63,6 +71,7 @@ final class DownloadRouter: NSObject, URLSessionDownloadDelegate, Sendable {
                     )
                     return true
                 }
+
                 if registered {
                     task.resume()
                 } else {
@@ -84,11 +93,14 @@ final class DownloadRouter: NSObject, URLSessionDownloadDelegate, Sendable {
             // ceiling while its completion was already on the way. A file it
             // claimed would otherwise stay in the temporary directory.
             if case .success(let (file, _)) = result { try? FileManager.default.removeItem(at: file) }
+
             return
         }
+
         waiter.outcome.resume(with: result)
     }
 
+    /// Reports progress to the waiter, and fails the download as soon as its ceiling is crossed.
     func urlSession(
         _ session: URLSession,
         downloadTask: URLSessionDownloadTask,
@@ -101,7 +113,9 @@ final class DownloadRouter: NSObject, URLSessionDownloadDelegate, Sendable {
         let waiter = waiting.withLock { held -> (DownloadCeiling, TransferProgress)? in
             held[downloadTask.taskIdentifier].map { ($0.ceiling, $0.onProgress) }
         }
+
         guard let (ceiling, onProgress) = waiter else { return }
+
         if let refusal = ceiling.refusal(
             written: totalBytesWritten,
             expected: totalBytesExpectedToWrite
@@ -113,9 +127,11 @@ final class DownloadRouter: NSObject, URLSessionDownloadDelegate, Sendable {
             finish(downloadTask.taskIdentifier, .failure(refusal))
             return
         }
+
         onProgress(totalBytesWritten, max(totalBytesExpectedToWrite, 0))
     }
 
+    /// Claims the finished file from the session's temporary location and wakes the waiter with it and the response.
     func urlSession(
         _ session: URLSession,
         downloadTask: URLSessionDownloadTask,
@@ -125,6 +141,7 @@ final class DownloadRouter: NSObject, URLSessionDownloadDelegate, Sendable {
             guard let response = downloadTask.response as? HTTPURLResponse else {
                 throw SNError.malformedResponse("response is not HTTP")
             }
+
             // The file lives only until this method returns — claimed at once.
             finish(downloadTask.taskIdentifier, .success((try ScratchFile.claim(location), response)))
         } catch {
@@ -132,12 +149,14 @@ final class DownloadRouter: NSObject, URLSessionDownloadDelegate, Sendable {
         }
     }
 
+    /// Wakes the waiter with the error when the task ends in one; a clean finish is already handled by the file callback.
     func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
         didCompleteWithError error: (any Error)?
     ) {
         guard let error else { return }
+
         finish(task.taskIdentifier, .failure(error))
     }
 }

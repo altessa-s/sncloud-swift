@@ -48,17 +48,24 @@ enum Redirects {
         if previous?.scheme?.lowercased() == "https", redirect.url?.scheme?.lowercased() != "https" {
             return nil
         }
+
         let staying = sameOrigin(previous, redirect.url)
         let method = redirect.httpMethod?.uppercased() ?? "GET"
+
         if !staying, !["GET", "HEAD"].contains(method) {
             return nil
         }
+
         let carried = credentials.filter { redirect.value(forHTTPHeaderField: $0) != nil }
+
         guard !carried.isEmpty, !staying else { return redirect }
+
         var stripped = redirect
+
         for field in carried {
             stripped.setValue(nil, forHTTPHeaderField: field)
         }
+
         return stripped
     }
 
@@ -67,16 +74,19 @@ enum Redirects {
     /// folded on the scheme and the host, neither of which is case-sensitive.
     static func sameOrigin(_ one: URL?, _ other: URL?) -> Bool {
         guard let one, let other,
-              let scheme = one.scheme?.lowercased(),
-              let otherScheme = other.scheme?.lowercased(),
-              let host = one.host()?.lowercased(),
-              let otherHost = other.host()?.lowercased()
+            let scheme = one.scheme?.lowercased(),
+            let otherScheme = other.scheme?.lowercased(),
+            let host = one.host()?.lowercased(),
+            let otherHost = other.host()?.lowercased()
         else { return false }
+
         return scheme == otherScheme && host == otherHost && port(of: one) == port(of: other)
     }
 
+    /// The URL's explicit port, or the default for `http` and `https`; `nil` for any other scheme.
     private static func port(of url: URL) -> Int? {
         if let port = url.port { return port }
+
         switch url.scheme?.lowercased() {
         case "https": return 443
         case "http": return 80
@@ -95,6 +105,7 @@ func followRedirect(
     on task: URLSessionTask
 ) -> URLRequest? {
     let previous = response.url ?? task.currentRequest?.url
+
     guard let following = Redirects.following(request, from: previous) else {
         Log.supernote.notice(
             "redirect to \(request.url?.host() ?? "elsewhere", .public) refused: it would leave the origin with a body, or leave HTTPS"
@@ -102,11 +113,13 @@ func followRedirect(
         SNWireLog.redirected(from: response, to: request)
         return nil
     }
+
     if following.allHTTPHeaderFields?.count != request.allHTTPHeaderFields?.count {
         Log.supernote.debug(
             "redirect leaves the origin: credentials are not carried to \(following.url?.host() ?? "elsewhere", .public)"
         )
     }
+
     SNWireLog.redirected(from: response, to: following)
     return following
 }

@@ -20,6 +20,7 @@ enum ScratchFile {
         (directory ?? FileManager.default.temporaryDirectory).appending(path: UUID().uuidString)
     }
 
+    /// Writes `data` atomically to a new scratch file and returns its URL; the caller removes it.
     static func write(_ data: Data) throws -> URL {
         let url = location()
         try data.write(to: url, options: .atomic)
@@ -30,13 +31,19 @@ enum ScratchFile {
     /// part of a multipart upload, streamed off disk like a whole file.
     static func slice(of source: URL, offset: Int64, length: Int64) throws -> URL {
         let url = location()
+
         guard FileManager.default.createFile(atPath: url.path, contents: nil) else {
             throw CocoaError(.fileWriteUnknown)
         }
+
         var finished = false
+
         defer { if !finished { try? FileManager.default.removeItem(at: url) } }
+
         let output = try FileHandle(forWritingTo: url)
+
         defer { try? output.close() }
+
         try output.writeSlice(of: source, offset: offset, length: length)
         finished = true
         return url
@@ -48,27 +55,35 @@ enum ScratchFile {
     static func claim(_ file: URL) throws -> URL {
         let url = location()
         let manager = FileManager.default
+
         do {
             try manager.moveItem(at: file, to: url)
         } catch {
             try manager.copyItem(at: file, to: url)
             try? manager.removeItem(at: file)
         }
+
         return url
     }
 }
 
+/// Streaming helpers for scratch files.
 extension FileHandle {
     /// A short source would change the bytes promised in the upload request.
     func writeSlice(of source: URL, offset: Int64, length: Int64) throws {
         let input = try FileHandle(forReadingFrom: source)
+
         defer { try? input.close() }
+
         try input.seek(toOffset: UInt64(offset))
         var remaining = length
+
         while remaining > 0 {
-            guard let chunk = try input.read(upToCount: Int(min(remaining, Int64(Digests.sliceSize)))), !chunk.isEmpty else {
+            guard let chunk = try input.read(upToCount: Int(min(remaining, Int64(Digests.sliceSize)))), !chunk.isEmpty
+            else {
                 throw SNError.malformedResponse("the file ended before its declared size")
             }
+
             try write(contentsOf: chunk)
             remaining -= Int64(chunk.count)
         }

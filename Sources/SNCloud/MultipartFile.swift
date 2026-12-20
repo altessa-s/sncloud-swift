@@ -11,7 +11,9 @@ import Foundation
 /// the slice of the original, the trailer — that `upload(fromFile:)` streams.
 /// The caller owns the file and removes it.
 struct MultipartFile {
+    /// The scratch file holding the whole form body.
     let url: URL
+    /// The `Content-Type` header value, carrying the form's boundary.
     let contentType: String
     /// The bytes before the file's own: what a count of bytes sent has to
     /// get past before any of the file has gone.
@@ -27,14 +29,19 @@ struct MultipartFile {
         boundary: String = "SNCloud-\(UUID().uuidString)"
     ) throws -> MultipartFile {
         let url = ScratchFile.location()
+
         guard FileManager.default.createFile(atPath: url.path, contents: nil) else {
             throw CocoaError(.fileWriteUnknown)
         }
+
         // Removed on any way out but success: a source that cannot be opened,
         // one shorter than declared, a full disk.
         var finished = false
+
         defer { if !finished { try? FileManager.default.removeItem(at: url) } }
+
         let output = try FileHandle(forWritingTo: url)
+
         defer { try? output.close() }
 
         // A quote or a line break in a file name would end the header early;
@@ -42,7 +49,8 @@ struct MultipartFile {
         let safeName = name.replacingOccurrences(of: "\"", with: "'")
             .replacingOccurrences(of: "\r", with: " ")
             .replacingOccurrences(of: "\n", with: " ")
-        let head = "--\(boundary)\r\n"
+        let head =
+            "--\(boundary)\r\n"
             + "Content-Disposition: form-data; name=\"file\"; filename=\"\(safeName)\"\r\n"
             + "Content-Type: application/octet-stream\r\n\r\n"
         let headBytes = Data(head.utf8)

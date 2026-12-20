@@ -3,9 +3,10 @@
 // found in the LICENSE file.
 
 import Foundation
-@testable import SNCloud
 import Synchronization
 import Testing
+
+@testable import SNCloud
 
 // The production transport and its delegates, with a server under them.
 //
@@ -21,33 +22,42 @@ import Testing
 
 // MARK: - Small requests
 
+/// Pins that a reply body one byte over the transport's size limit fails with an oversized-response error.
 @Test("A body past the ceiling is refused rather than carried upwards")
 func refusesABodyPastTheCeiling() async throws {
     let over = SNURLSessionTransport.bodyLimit + 1
     let url = ScriptedServer.expect(.init(chunks: [Data(count: over)]))
     let session = ScriptedServer.session()
+
     defer { session.finishTasksAndInvalidate() }
+
     await #expect(throws: SNError.oversizedResponse(bytes: over, limit: SNURLSessionTransport.bodyLimit)) {
         _ = try await SNURLSessionTransport(session: session).send(URLRequest(url: url))
     }
 }
 
+/// Pins that a reply that is not an HTTP response fails with a malformed-response error.
 @Test("A reply that is not HTTP is refused rather than cast away")
 func refusesAReplyThatIsNotHTTP() async throws {
     let url = ScriptedServer.expect(.init(isHTTP: false, chunks: [Data("a reply".utf8)]))
     let session = ScriptedServer.session()
+
     defer { session.finishTasksAndInvalidate() }
+
     await #expect(throws: SNError.malformedResponse("response is not HTTP")) {
         _ = try await SNURLSessionTransport(session: session).send(URLRequest(url: url))
     }
 }
 
+/// Pins that a GET redirected to another origin arrives without the token, channel and cookie headers.
 @Test("A cross-origin redirect of a GET loses the account's credentials on the way")
 func stripsCredentialsOnARedirect() async throws {
     let target = ScriptedServer.expect(.init(chunks: [Data("ok".utf8)]), host: "storage.invalid")
     let start = ScriptedServer.expect(.init(redirectsTo: target), host: "viewer.invalid")
     let session = ScriptedServer.session(delegate: RedirectWatcher())
+
     defer { session.finishTasksAndInvalidate() }
+
     var request = URLRequest(url: start)
     request.setValue("token", forHTTPHeaderField: "x-access-token")
     request.setValue("token_MACOSuuid_1", forHTTPHeaderField: "channel")
@@ -62,12 +72,15 @@ func stripsCredentialsOnARedirect() async throws {
     #expect(arrived["Cookie"] == nil)
 }
 
+/// Pins that a POST redirected to another origin is not followed: the 302 comes back and the target is never reached.
 @Test("A cross-origin redirect of a POST is not followed at all")
 func refusesToCarryABodyAcrossOrigins() async throws {
     let target = ScriptedServer.expect(.init(chunks: [Data("ok".utf8)]), host: "elsewhere.invalid")
     let start = ScriptedServer.expect(.init(redirectsTo: target), host: "viewer.invalid")
     let session = ScriptedServer.session(delegate: RedirectWatcher())
+
     defer { session.finishTasksAndInvalidate() }
+
     var request = URLRequest(url: start)
     request.httpMethod = "POST"
     request.httpBody = Data(#"{"password":"digest"}"#.utf8)
@@ -80,18 +93,25 @@ func refusesToCarryABodyAcrossOrigins() async throws {
 
 // MARK: - Downloads
 
+/// Tests of the download router against the scripted server.
 @Suite("A download, over the delegate that carries it", .serialized)
 struct DownloadDelegateTests {
+    /// Size of one scripted body piece.
     static let chunk = 64 << 10
+    /// Body pieces the scripted server sends for a download.
     static let chunks = Array(repeating: Data(count: chunk), count: 8)
+    /// Total length of `chunks` in bytes.
     static let bodyLength = Int64(chunk * 8)
 
+    /// Pins that a download reports progress in several steps ending at the full length and returns a readable file.
     @Test("A download reports while it arrives and hands over a file that lives")
     func reportsAndHandsOverAFile() async throws {
         let url = ScriptedServer.expect(.init(chunks: Self.chunks))
         let router = DownloadRouter()
         let session = ScriptedServer.session(delegate: router)
+
         defer { session.finishTasksAndInvalidate() }
+
         let reports = Mutex<[Int64]>([])
 
         let (file, response) = try await router.run(
@@ -100,6 +120,7 @@ struct DownloadDelegateTests {
             onProgress: { done, _ in reports.withLock { $0.append(done) } },
             in: session
         )
+
         defer { try? FileManager.default.removeItem(at: file) }
 
         #expect(response.statusCode == 200)
@@ -108,11 +129,13 @@ struct DownloadDelegateTests {
         #expect(reports.withLock { $0.last } == Self.bodyLength)
     }
 
+    /// Pins that a declared length over the ceiling fails with an oversized-response error.
     @Test("A declared length past the ceiling is refused before the body")
     func refusesADeclaredLength() async {
         let url = ScriptedServer.expect(.init(chunks: Self.chunks))
         let router = DownloadRouter()
         let session = ScriptedServer.session(delegate: router)
+
         defer { session.finishTasksAndInvalidate() }
 
         await #expect(throws: SNError.oversizedResponse(bytes: Int(Self.bodyLength), limit: 1024)) {
@@ -122,11 +145,13 @@ struct DownloadDelegateTests {
         }
     }
 
+    /// Pins that a body with no declared length is stopped once it passes the ceiling, and the server sees the stop.
     @Test("A body running past the ceiling without declaring it is stopped")
     func stopsAnUndeclaredOverrun() async {
         let url = ScriptedServer.expect(.init(declaresLength: false, chunks: Self.chunks, stallsUntilStopped: 2))
         let router = DownloadRouter()
         let session = ScriptedServer.session(delegate: router)
+
         defer { session.finishTasksAndInvalidate() }
 
         await #expect(throws: SNError.self) {
@@ -141,15 +166,18 @@ struct DownloadDelegateTests {
         #expect(ScriptedServer.delivered(url) < Self.chunks.count)
     }
 
+    /// Pins that cancelling the awaiting task takes the request off the wire.
     @Test("A download the caller gave up on is taken off the wire")
     func cancelsOnTheWire() async {
         let url = ScriptedServer.expect(.init(parks: true))
         let router = DownloadRouter()
         let session = ScriptedServer.session(delegate: router)
+
         defer { session.finishTasksAndInvalidate() }
 
         let asking = Task {
-            try await router.run(URLRequest(url: url), ceiling: DownloadCeiling(limitBytes: .max), onProgress: { _, _ in }, in: session)
+            try await router.run(
+                URLRequest(url: url), ceiling: DownloadCeiling(limitBytes: .max), onProgress: { _, _ in }, in: session)
         }
         await until("the request to reach the wire") { ScriptedServer.reached(url) }
         asking.cancel()
@@ -157,6 +185,7 @@ struct DownloadDelegateTests {
     }
 }
 
+/// Pins the ceiling rule: it refuses when the written or the declared size is over the limit and ignores a declared -1.
 @Test("The ceiling believes whichever of the two numbers is larger, and an undeclared length says nothing")
 func ceilingRule() {
     let ceiling = DownloadCeiling(limitBytes: 100)
@@ -168,13 +197,18 @@ func ceilingRule() {
 
 // MARK: - Uploads
 
+/// Pins that an upload from a file reports the 200 answer and body and reaches the server.
 @Test("A file goes up from disk, its progress reported, its answer read")
 func uploadsFromDisk() async throws {
     let url = ScriptedServer.expect(.init(chunks: [Data(#"{"success":true}"#.utf8)]))
     let session = ScriptedServer.session()
+
     defer { session.finishTasksAndInvalidate() }
+
     let file = try ScratchFile.write(Data(count: 200_000))
+
     defer { try? FileManager.default.removeItem(at: file) }
+
     var request = URLRequest(url: url)
     request.httpMethod = "PUT"
 
@@ -191,10 +225,13 @@ func uploadsFromDisk() async throws {
 /// if it does not within `seconds`.
 func until(_ what: String, within seconds: TimeInterval = 10, _ condition: @Sendable () async -> Bool) async {
     let deadline = ContinuousClock.now.advanced(by: .seconds(seconds))
+
     while ContinuousClock.now < deadline {
         if await condition() { return }
+
         try? await Task.sleep(for: .milliseconds(2))
     }
+
     Issue.record("timed out waiting for \(what)")
 }
 
@@ -204,11 +241,17 @@ func until(_ what: String, within seconds: TimeInterval = 10, _ condition: @Send
 /// status, a body in as many pieces as the test wants, a length declared or
 /// not, a redirect, a reply that is not HTTP. A copy of `rmcloud-swift`'s.
 final class ScriptedServer: URLProtocol {
+    /// What the server does for one URL: the response, how the body is delivered and when it stalls or never answers.
     struct Script: Sendable {
+        /// HTTP status of the reply.
         var status = 200
+        /// Whether the reply is an HTTP response at all.
         var isHTTP = true
+        /// If set, the reply is a 302 to this URL.
         var redirectsTo: URL?
+        /// Whether the response declares a Content-Length.
         var declaresLength = true
+        /// Pieces the body is delivered in.
         var chunks: [Data] = []
         /// Never answer: the only way out is the caller giving up.
         var parks = false
@@ -218,34 +261,46 @@ final class ScriptedServer: URLProtocol {
         var stallsUntilStopped: Int?
     }
 
+    /// A scripted URL's script together with what the server saw happen to it.
     private struct Exchange {
+        /// The script to follow.
         var script: Script
+        /// Whether the request has arrived.
         var reached = false
+        /// Number of body pieces delivered.
         var delivered = 0
+        /// Whether the client has stopped loading.
         var stopped = false
+        /// Headers the request arrived with.
         var headers: [String: String] = [:]
     }
 
+    /// Exchanges by absolute URL.
     private static let exchanges = Mutex<[String: Exchange]>([:])
 
+    /// Registers a script under a new unique URL on `host` and returns that URL.
     static func expect(_ script: Script, host: String = "server.invalid") -> URL {
         let url = URL.constant("https://\(host)/api/\(UUID().uuidString)")
         exchanges.withLock { $0[url.absoluteString] = Exchange(script: script) }
         return url
     }
 
+    /// Returns whether a request for `url` has reached the server.
     static func reached(_ url: URL) -> Bool {
         exchanges.withLock { $0[url.absoluteString]?.reached ?? false }
     }
 
+    /// Returns the headers the request for `url` arrived with.
     static func headers(_ url: URL) -> [String: String] {
         exchanges.withLock { $0[url.absoluteString]?.headers ?? [:] }
     }
 
+    /// Returns how many body pieces were delivered for `url`.
     static func delivered(_ url: URL) -> Int {
         exchanges.withLock { $0[url.absoluteString]?.delivered ?? 0 }
     }
 
+    /// Waits for the request for `url` to be stopped by the client and returns whether it was.
     static func stops(_ url: URL) async -> Bool {
         await until("the request to be called off") {
             exchanges.withLock { $0[url.absoluteString]?.stopped ?? false }
@@ -260,24 +315,31 @@ final class ScriptedServer: URLProtocol {
         return URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
     }
 
+    /// Accepts every request.
     override static func canInit(with request: URLRequest) -> Bool { true }
+    /// Returns the request unchanged.
     override static func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
+    /// Records the arrival, then answers with a redirect, nothing at all, or the scripted response and body pieces.
     override func startLoading() {
         let arrived = request.allHTTPHeaderFields ?? [:]
+
         guard let url = request.url,
-              let script = Self.exchanges.withLock({ held -> Script? in
-                  guard var exchange = held[url.absoluteString] else { return nil }
-                  exchange.reached = true
-                  exchange.headers = arrived
-                  held[url.absoluteString] = exchange
-                  return exchange.script
-              })
+            let script = Self.exchanges.withLock({ held -> Script? in
+                guard var exchange = held[url.absoluteString] else { return nil }
+
+                exchange.reached = true
+                exchange.headers = arrived
+                held[url.absoluteString] = exchange
+                return exchange.script
+            })
         else {
             client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
             return
         }
+
         guard !script.parks else { return }
+
         if let target = script.redirectsTo {
             let response = HTTPURLResponse.fake(302, for: url, headers: ["Location": target.absoluteString])
             var following = URLRequest(url: target)
@@ -300,7 +362,8 @@ final class ScriptedServer: URLProtocol {
         let key = url.absoluteString
         DispatchQueue.global().async {
             let length = script.chunks.reduce(0) { $0 + $1.count }
-            let response: URLResponse = script.isHTTP
+            let response: URLResponse =
+                script.isHTTP
                 ? HTTPURLResponse.fake(
                     script.status, for: url, headers: script.declaresLength ? ["Content-Length": String(length)] : [:]
                 )
@@ -309,40 +372,54 @@ final class ScriptedServer: URLProtocol {
                     expectedContentLength: script.declaresLength ? length : -1, textEncodingName: nil
                 )
             client?.urlProtocol(me, didReceive: response, cacheStoragePolicy: .notAllowed)
+
             for (index, chunk) in script.chunks.enumerated() {
                 if index == script.stallsUntilStopped {
                     var patience = 1000
+
                     while patience > 0, Self.exchanges.withLock({ $0[key]?.stopped == false }) {
                         Thread.sleep(forTimeInterval: 0.005)
                         patience -= 1
                     }
                 }
+
                 guard Self.exchanges.withLock({ $0[key]?.stopped == false }) else { return }
+
                 client?.urlProtocol(me, didLoad: chunk)
                 Self.exchanges.withLock { $0[key]?.delivered += 1 }
                 Thread.sleep(forTimeInterval: script.pace)
             }
+
             client?.urlProtocolDidFinishLoading(me)
         }
     }
 
+    /// Records that the client stopped loading, which ends delivery.
     override func stopLoading() {
         guard let key = request.url?.absoluteString else { return }
+
         Self.exchanges.withLock { $0[key]?.stopped = true }
     }
 }
 
+/// Pins that a JSON or upload reply with no declared length is stopped once past the body limit, and the server
+/// sees the stop.
 @Test("JSON and upload replies are stopped mid-body without a declared length", arguments: [false, true])
 func streamingBodyLimit(_ upload: Bool) async throws {
     let chunk = Data(count: 1024 * 1024)
-    let url = ScriptedServer.expect(.init(
-        declaresLength: false, chunks: Array(repeating: chunk, count: 40), stallsUntilStopped: 33
-    ))
+    let url = ScriptedServer.expect(
+        .init(
+            declaresLength: false, chunks: Array(repeating: chunk, count: 40), stallsUntilStopped: 33
+        ))
     let session = ScriptedServer.session()
+
     defer { session.finishTasksAndInvalidate() }
+
     let transport = SNURLSessionTransport(session: session)
     let file = try ScratchFile.write(Data("synthetic".utf8))
+
     defer { try? FileManager.default.removeItem(at: file) }
+
     var request = URLRequest(url: url)
     request.httpMethod = upload ? "PUT" : "GET"
     await #expect(throws: SNError.oversizedResponse(bytes: 33 * 1024 * 1024, limit: SNURLSessionTransport.bodyLimit)) {
@@ -356,36 +433,49 @@ func streamingBodyLimit(_ upload: Bool) async throws {
     #expect(ScriptedServer.delivered(url) == 33)
 }
 
+/// Pins that cancelling a JSON request or upload the server never answers fails it with a cancelled error and
+/// stops the request.
 @Test("Cancelling a JSON request or upload reply wakes its reader", arguments: [false, true])
 func responseCancellation(_ upload: Bool) async throws {
     let url = ScriptedServer.expect(.init(parks: true))
     let session = ScriptedServer.session()
+
     defer { session.finishTasksAndInvalidate() }
+
     let file = try ScratchFile.write(Data("synthetic".utf8))
+
     defer { try? FileManager.default.removeItem(at: file) }
+
     let reading = Task {
         let transport = SNURLSessionTransport(session: session)
         var request = URLRequest(url: url)
         request.httpMethod = upload ? "PUT" : "GET"
+
         if upload {
             return try await transport.upload(request, fromFile: file) { _, _ in }
         }
+
         return try await transport.send(request)
     }
     await until("the response request to arrive") { ScriptedServer.reached(url) }
     reading.cancel()
+
     do {
         _ = try await reading.value
         Issue.record("the cancelled response reader succeeded")
     } catch {
         #expect((error as? URLError)?.code == .cancelled)
     }
+
     #expect(await ScriptedServer.stops(url))
 }
 
+/// Pins that the default download refuses a body over the byte limit and writes a file for a body within it.
 @Test("The default transport download checks its byte limit before creating a file")
 func defaultDownloadLimit() async throws {
+    /// Transport that answers every request with the same three bytes.
     struct MemoryTransport: SNTransporting {
+        /// Returns the three bytes with a fake 200 response.
         func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
             (Data([1, 2, 3]), .fake(for: request.url))
         }
@@ -397,16 +487,20 @@ func defaultDownloadLimit() async throws {
         try FileManager.default.removeItem(at: file)
     }
     let (file, _) = try await MemoryTransport().download(request, limitBytes: 3) { _, _ in }
+
     defer { try? FileManager.default.removeItem(at: file) }
+
     #expect(try Data(contentsOf: file) == Data([1, 2, 3]))
 }
 
+/// Pins that a download whose task was cancelled before it began fails as cancelled with no delegate callback.
 @Test("A download cancelled before registration needs no delegate callback")
 func preCancelledDownload() async throws {
     let router = DownloadRouter()
     let queue = OperationQueue()
     queue.isSuspended = true
     let session = URLSession(configuration: .ephemeral, delegate: router, delegateQueue: queue)
+
     defer {
         queue.isSuspended = false
         session.invalidateAndCancel()
@@ -415,7 +509,9 @@ func preCancelledDownload() async throws {
     let completed = Mutex(false)
     let run = Task {
         withUnsafeCurrentTask { $0?.cancel() }
+
         defer { completed.withLock { $0 = true } }
+
         return try await router.run(
             URLRequest(url: .constant("https://example.invalid/file")),
             ceiling: DownloadCeiling(limitBytes: 8), onProgress: { _, _ in }, in: session

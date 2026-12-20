@@ -3,12 +3,14 @@
 // found in the LICENSE file.
 
 import Foundation
-@testable import SNCloud
 import Synchronization
+
+@testable import SNCloud
 
 // The doubles every suite here leans on: a scripted transport, a store of
 // secrets that never touches a Keychain, a sleeper that does not sleep.
 
+/// Test construction of canned HTTP responses.
 extension HTTPURLResponse {
     /// The answer a fake transport hands back. `HTTPURLResponse.init` is
     /// failable and never fails on what these suites hand it, so the unwrap is
@@ -20,20 +22,27 @@ extension HTTPURLResponse {
         file: StaticString = #fileID,
         line: UInt = #line
     ) -> HTTPURLResponse {
-        guard let url, let response = HTTPURLResponse(
-            url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers
-        ) else {
+
+        guard let url,
+            let response = HTTPURLResponse(
+                url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers
+            )
+        else {
             preconditionFailure("no response for \(status)", file: file, line: line)
         }
+
         return response
     }
 }
 
+/// Test construction of URLs from literals.
 extension URL {
+    /// Parses `text` as a URL, stopping the test run at the caller's line if it is not one.
     static func constant(_ text: String, file: StaticString = #fileID, line: UInt = #line) -> URL {
         guard let url = URL(string: text) else {
             preconditionFailure("not a URL: \(text)", file: file, line: line)
         }
+
         return url
     }
 }
@@ -47,9 +56,13 @@ extension URL {
 /// has run dry answers 500 — a test that sends more than it scripted fails
 /// loudly rather than hanging.
 final class ScriptedTransport: SNTransporting {
+    /// One scripted answer: status, body or raw bytes, and headers.
     struct Reply: Sendable {
+        /// The HTTP status the reply carries.
         var status: Int = 200
+        /// The response body as text.
         var body: String = ""
+        /// The response headers, JSON content type by default.
         var headers: [String: String] = ["Content-Type": "application/json"]
         /// Bytes that are not text — an image from storage — in place of `body`.
         var bytes: Data?
@@ -67,13 +80,17 @@ final class ScriptedTransport: SNTransporting {
         }
     }
 
+    /// The scripted replies still to be served, front first.
     private let replies: Mutex<[Reply]>
+    /// The temporary files written by downloads.
     private let written = Mutex<[URL]>([])
 
     /// Every temporary file a download wrote, so that a test can ask which of
     /// them are still there.
     var downloadedFiles: [URL] { written.withLock { $0 } }
+    /// Every request received, in order.
     private let recorded = Mutex<[URLRequest]>([])
+    /// The XSRF tokens the handshake hands out, front first.
     private let xsrfTokens: Mutex<[String]>
 
     /// `xsrf` lists the tokens successive handshakes hand out; the last one
@@ -89,8 +106,11 @@ final class ScriptedTransport: SNTransporting {
     /// The requests that were not the XSRF handshake.
     var calls: [URLRequest] { requests.filter { $0.url?.path != "/api/csrf" } }
 
+    /// The number of XSRF handshakes among the requests.
     var handshakes: Int { requests.count - calls.count }
 
+    /// Serves the next reply as a download: writes its body to a temporary file and reports the full size as
+    /// progress.
     func download(
         _ request: URLRequest,
         limitBytes: Int64,
@@ -103,8 +123,11 @@ final class ScriptedTransport: SNTransporting {
         return (file, response)
     }
 
+    /// Records the request, answers the XSRF handshake itself, and otherwise serves the next scripted reply, or 500
+    /// when none is left.
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         recorded.withLock { $0.append(request) }
+
         if request.url?.path == "/api/csrf" {
             let token = xsrfTokens.withLock { queue -> String in
                 queue.count > 1 ? queue.removeFirst() : (queue.first ?? "xsrf")
@@ -115,6 +138,7 @@ final class ScriptedTransport: SNTransporting {
             ]
             return (Data(), .fake(for: request.url, headers: headers))
         }
+
         let reply = replies.withLock { queue -> Reply in
             queue.isEmpty ? Reply(status: 500) : queue.removeFirst()
         }
@@ -122,12 +146,14 @@ final class ScriptedTransport: SNTransporting {
     }
 }
 
+/// Test access to a request's JSON body.
 extension URLRequest {
     /// The JSON body this request carried, as an object to ask questions of.
     var jsonBody: [String: Any] {
         guard let body = httpBody,
-              let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
+            let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
         else { return [:] }
+
         return object
     }
 }
@@ -135,20 +161,25 @@ extension URLRequest {
 /// The secrets, doubled. A real store writes into the Keychain of whoever runs
 /// the tests, and what it would write there are tokens.
 final class InMemorySecrets: SNSecretStoring {
+    /// The stored secrets.
     private let storage = Mutex<[SNSecret: String]>([:])
 
+    /// Creates a store holding `initial`.
     init(_ initial: [SNSecret: String] = [:]) {
         storage.withLock { $0 = initial }
     }
 
+    /// Returns the stored value for `which`, or nil.
     func secret(_ which: SNSecret) throws -> String? {
         storage.withLock { $0[which] }
     }
 
+    /// Stores `value` under `which`.
     func keep(_ value: String, as which: SNSecret) throws {
         storage.withLock { $0[which] = value }
     }
 
+    /// Removes the value stored under `which`.
     func discard(_ which: SNSecret) throws {
         storage.withLock { $0[which] = nil }
     }
@@ -156,10 +187,13 @@ final class InMemorySecrets: SNSecretStoring {
 
 /// A sleeper that waits for nothing but remembers how long it was asked for.
 final class RecordingSleeper: SNSleeping {
+    /// The durations requested so far.
     private let recorded = Mutex<[Duration]>([])
 
+    /// The durations requested so far, in order.
     var delays: [Duration] { recorded.withLock { $0 } }
 
+    /// Records `duration` and returns at once.
     func sleep(for duration: Duration) async throws {
         recorded.withLock { $0.append(duration) }
     }

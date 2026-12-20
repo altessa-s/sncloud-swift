@@ -13,6 +13,9 @@ excluded:
   - SNCloud.xcodeproj
 
 disabled_rules:
+  # Layout belongs to `swift format`, which puts the opening brace of a statement
+  # or signature that runs over several lines on a line of its own.
+  - opening_brace
   # House style, shared with the packages beside this one.
   - trailing_comma
   # The test suites grow by cases rather than by concerns, because that is how
@@ -63,3 +66,8 @@ identifier_name:
 
 large_tuple:
   warning: 3
+
+# `swift format` spreads long calls over more lines, which counts as code.
+type_body_length:
+  warning: 300
+  error: 400

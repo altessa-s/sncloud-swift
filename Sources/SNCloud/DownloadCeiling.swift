@@ -9,6 +9,7 @@
 /// questions of: what it does with a length nobody declared, and which of the
 /// two numbers it believes.
 struct DownloadCeiling: Sendable {
+    /// The most bytes the download may reach, declared or written.
     let limitBytes: Int64
 
     /// Why this download must stop, or `nil` to let it carry on.
@@ -20,7 +21,9 @@ struct DownloadCeiling: Sendable {
     /// for. An undeclared length arrives negative and says nothing either way.
     func refusal(written: Int64, expected: Int64) -> SNError? {
         let over = max(written, expected)
+
         guard over > limitBytes else { return nil }
+
         return .oversizedResponse(bytes: Int(clamping: over), limit: Int(clamping: limitBytes))
     }
 }

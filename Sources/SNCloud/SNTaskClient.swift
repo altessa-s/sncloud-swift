@@ -29,8 +29,11 @@ import RedactLog
 /// - **Recurring tasks** are read as their rule (`recurrence`); their
 ///   occurrences, which the official app does not read either, are not.
 public actor SNTaskClient {
+    /// The session that supplies the token and the app headers.
     let session: SNSession
+    /// The shared HTTP layer taken from the session.
     let channel: SNChannel
+    /// The clock that stamps the change time of lists and tasks; tests replace it.
     private let now: @Sendable () -> Date
 
     /// How many entries one page asks for. The service's own default is 20.
@@ -38,6 +41,7 @@ public actor SNTaskClient {
     /// A ceiling on pages, against a server whose page token never runs out.
     static let pageLimit = 10_000
 
+    /// Creates a client that sends its calls through `session`.
     public init(session: SNSession, now: @escaping @Sendable () -> Date = Date.init) {
         self.session = session
         self.channel = session.channel
@@ -65,7 +69,8 @@ public actor SNTaskClient {
     /// a bare `500` rather than a code, which arrives as `rejected`.
     public func list(_ id: String) async throws -> SNTaskList {
         try await call(
-            "\(SNPath.taskList)/\(try Self.component(id))", method: "GET", body: NoBody(), changes: false, as: SNTaskList.self
+            "\(SNPath.taskList)/\(try Self.component(id))", method: "GET", body: NoBody(), changes: false,
+            as: SNTaskList.self
         )
     }
 
@@ -80,13 +85,16 @@ public actor SNTaskClient {
         let stamp = now()
         let answer = try await call(
             SNPath.taskList,
-            body: NewList(taskListId: id, title: title, lastModified: stamp.milliseconds, createTime: stamp.milliseconds),
+            body: NewList(
+                taskListId: id, title: title, lastModified: stamp.milliseconds, createTime: stamp.milliseconds),
             changes: true,
             as: ListCreated.self
         )
+
         guard let made = answer.taskListId, !made.isEmpty else {
             throw SNError.malformedResponse("schedule/group named no list")
         }
+
         return SNTaskList(id: made, title: title, modified: stamp, created: stamp)
     }
 
@@ -143,11 +151,18 @@ public actor SNTaskClient {
     @discardableResult
     public func create(_ task: SNTask) async throws -> SNTask {
         let stamp = now()
+
         if !task.id.isEmpty { _ = try Self.component(task.id) }
+
         let answer = try await call(
-            SNPath.task, body: TaskBody(task: task, lastModified: stamp.milliseconds), changes: true, as: TaskCreated.self
+            SNPath.task, body: TaskBody(task: task, lastModified: stamp.milliseconds), changes: true,
+            as: TaskCreated.self
         )
-        guard let made = answer.taskId, !made.isEmpty else { throw SNError.malformedResponse("schedule/task named no task") }
+
+        guard let made = answer.taskId, !made.isEmpty else {
+            throw SNError.malformedResponse("schedule/task named no task")
+        }
+
         var created = task
         created.id = made
         created.modified = stamp
@@ -160,7 +175,8 @@ public actor SNTaskClient {
     public func update(_ task: SNTask) async throws -> SNTask {
         _ = try Self.component(task.id)
         let stamp = now()
-        try await call(SNPath.task, method: "PUT", body: TaskBody(task: task, lastModified: stamp.milliseconds), changes: true)
+        try await call(
+            SNPath.task, method: "PUT", body: TaskBody(task: task, lastModified: stamp.milliseconds), changes: true)
         var updated = task
         updated.modified = stamp
         return updated
@@ -179,9 +195,11 @@ public actor SNTaskClient {
     /// is refused before it is sent.
     static func component(_ id: String) throws -> String {
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
+
         guard !id.isEmpty, id.unicodeScalars.allSatisfy(allowed.contains) else {
             throw SNError.malformedResponse("not a to-do identifier: \(id)")
         }
+
         return id
     }
 
@@ -194,18 +212,24 @@ public actor SNTaskClient {
         var items: [Item] = []
         var token: String?
         var seen: Set<String> = []
+
         for _ in 0..<Self.pageLimit {
             let page = try await fetch(token, generation)
             items += page.items
+
             guard let next = page.next, !next.isEmpty else { return items }
+
             guard seen.insert(next).inserted else {
                 throw SNError.malformedResponse("the to-do listing named page \(next) twice")
             }
+
             token = next
         }
+
         throw SNError.malformedResponse("the to-do listing ran past \(Self.pageLimit) pages")
     }
 
+    /// Sends a to-do call to the app host and decodes the answer as `Payload`.
     private func call<Payload: Decodable & Sendable>(
         _ path: String,
         method: String = "POST",
@@ -222,7 +246,10 @@ public actor SNTaskClient {
         )
     }
 
-    private func call(_ path: String, method: String = "POST", body: some Encodable & Sendable, changes: Bool) async throws {
+    /// Sends a to-do call whose answer body is ignored.
+    private func call(_ path: String, method: String = "POST", body: some Encodable & Sendable, changes: Bool)
+        async throws
+    {
         _ = try await call(path, method: method, body: body, changes: changes, as: SNChannel.Nothing.self)
     }
 }
@@ -232,35 +259,52 @@ public actor SNTaskClient {
 /// Both page fields are strings to the service — the page size and the page
 /// number alike.
 private struct ListPage: Encodable {
+    /// How many entries the page holds, as a string.
     let maxResults: String
+    /// The token of the page to fetch; `nil` asks for the first.
     let pageToken: String?
 }
 
 /// `nextPageTokens`, plural, in the request; `nextPageToken` in the answer.
 /// The service's spelling, both.
 private struct TaskPage: Encodable {
+    /// How many entries the page holds, as a string.
     let maxResults: String
+    /// The token of the page to fetch; `nil` asks for the first.
     let nextPageTokens: String?
 }
 
+/// One page of the list listing.
 private struct ListsAnswer: Decodable {
+    /// The token of the next page; empty or `nil` on the last.
     let pageToken: String?
+    /// The list rows, each with its deletion mark.
     let scheduleTaskGroup: [Marked<SNTaskList>]?
 }
 
+/// One page of the task listing.
 private struct TasksAnswer: Decodable {
+    /// The token of the next page; empty or `nil` on the last.
     let nextPageToken: String?
+    /// The task rows, each with its deletion mark.
     let scheduleTask: [Marked<SNTask>]?
 }
 
+/// The body that creates a list.
 private struct NewList: Encodable {
+    /// The identifier to give the list; `nil` lets the service make one.
     let taskListId: String?
+    /// The list's name.
     let title: String
+    /// The time of the change, in milliseconds.
     let lastModified: Int64
+    /// The list's creation time, in milliseconds.
     let createTime: Int64
 
+    /// The keys of the create body.
     enum CodingKeys: String, CodingKey { case taskListId, title, lastModified, createTime }
 
+    /// Writes the list, leaving `taskListId` out when none is given.
     func encode(to encoder: any Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encodeIfPresent(taskListId, forKey: .taskListId)
@@ -270,16 +314,24 @@ private struct NewList: Encodable {
     }
 }
 
+/// The body that renames a list.
 private struct RenamedList: Encodable {
+    /// The identifier of the list to rename.
     let taskListId: String
+    /// The list's new name.
     let title: String
+    /// The time of the change, in milliseconds.
     let lastModified: Int64
 }
 
+/// The answer to a list create.
 private struct ListCreated: Decodable {
+    /// The identifier the service gave the list; `nil` when it sent none.
     let taskListId: String?
 }
 
+/// The answer to a task create.
 private struct TaskCreated: Decodable {
+    /// The identifier the service gave the task; `nil` when it sent none.
     let taskId: String?
 }

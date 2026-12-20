@@ -14,12 +14,18 @@ import RedactLog
 /// one state, and a login that fetched them is what the first listing after it
 /// has to present.
 final class SNChannel: Sendable {
+    /// Where the `/api` calls go: the apps' host and the web host.
     let endpoints: SNEndpoints
+    /// Carries each request and returns the raw response; replaced by a fake in tests.
     let transport: any SNTransporting
+    /// Decides which failures are asked again and how long to wait.
     let policy: SNRetryPolicy
+    /// Waits between retries; replaced by a fake in tests.
     let sleeper: any SNSleeping
+    /// The cookies and XSRF token shared by every call on this channel.
     let browser = BrowserState()
 
+    /// Creates a channel over `transport`, retrying under `policy` and sleeping with `sleeper`.
     init(
         endpoints: SNEndpoints,
         transport: any SNTransporting,
@@ -52,9 +58,11 @@ final class SNChannel: Sendable {
         let data = body is NoBody ? nil : try JSONEncoder().encode(body)
         let url = api == .web ? endpoints.web(path) : endpoints.app(path)
         var request = SNRequest.json(url, method: method, body: data)
+
         for (field, value) in headers {
             request.setValue(value, forHTTPHeaderField: field)
         }
+
         if let timeout { request.timeoutInterval = timeout }
 
         // The whole call — every retry, every second chance on a 403 — belongs
@@ -64,6 +72,7 @@ final class SNChannel: Sendable {
         // attempt overtaken at any suspension cannot pick up the next one's.
         let current = await browser.epoch
         let epoch = fixed ?? current
+
         do {
             return try await withRetry(
                 policy: policy,
@@ -106,26 +115,34 @@ final class SNChannel: Sendable {
     private func exchange(_ request: URLRequest, token: String?, epoch: Int, api: SNAPI) async throws -> Data {
         let xsrf = api == .web && endpoints.webUsesXSRF
         var request = request
+
         if let token {
             request.setValue(token, forHTTPHeaderField: SNRequest.accessTokenHeader)
         }
+
         var refreshed = false
+
         while true {
             let prepared = try await browser.prepare(request, channel: self, api: api, epoch: epoch)
             let (data, response) = try await transport.send(prepared)
+
             // The jar is the web page's: an answer from the apps' host has no
             // business in it, and the jar does not keep a cookie's origin, so
             // one kept from there would go to the web host next.
             if api == .web { await browser.absorb(response, epoch: epoch) }
+
             // An answer that arrives after its conversation ended is not
             // handed on: whoever ended it has said what they think of it.
             guard await browser.epoch == epoch else { throw SNError.notLoggedIn }
+
             if response.statusCode == 403, xsrf, !refreshed {
                 refreshed = true
                 await browser.forgetXSRF(epoch: epoch)
                 continue
             }
+
             if let refusal = SNError.fromHTTP(response) { throw Self.explained(refusal, by: data) }
+
             return data
         }
     }
@@ -139,10 +156,12 @@ final class SNChannel: Sendable {
     /// code beside it would turn a server's bad moment into a final answer.
     static func explained(_ refusal: SNError, by body: Data) -> SNError {
         guard case .http(let status, _) = refusal, (400..<500).contains(status) else { return refusal }
+
         guard let envelope = try? JSONDecoder().decode(Envelope.self, from: body),
-              let code = envelope.errorCode, !code.trimmingCharacters(in: .whitespaces).isEmpty,
-              envelope.success?.value != true
+            let code = envelope.errorCode, !code.trimmingCharacters(in: .whitespaces).isEmpty,
+            envelope.success?.value != true
         else { return refusal }
+
         return SNError.fromEnvelope(code: code, message: envelope.errorMsg)
     }
 
@@ -154,17 +173,24 @@ final class SNChannel: Sendable {
             // Every attempt, the retries included, checks its conversation is
             // still the current one before it borrows the jar.
             var request = SNRequest.to(url)
+
             if let cookie = try await browser.cookieHeader(epoch: epoch) {
                 request.setValue(cookie, forHTTPHeaderField: "Cookie")
             }
+
             let (_, response) = try await transport.send(request)
             await browser.absorb(response, epoch: epoch)
+
             guard await browser.epoch == epoch else { throw SNError.notLoggedIn }
+
             if let refusal = SNError.fromHTTP(response) { throw refusal }
+
             if let token = response.value(forHTTPHeaderField: SNRequest.xsrfHeader), !token.isEmpty {
                 return token
             }
+
             if let token = await browser.cookie(SNRequest.xsrfCookie) { return token }
+
             throw SNError.malformedResponse("the XSRF handshake named no token")
         }
     }
@@ -174,6 +200,7 @@ final class SNChannel: Sendable {
     static func open<Payload: Decodable>(_ data: Data, as payload: Payload.Type) throws -> Payload {
         let decoder = JSONDecoder()
         let envelope: Envelope
+
         do {
             envelope = try decoder.decode(Envelope.self, from: data)
         } catch {
@@ -181,13 +208,16 @@ final class SNChannel: Sendable {
             // be an answer to a login, and this message reaches the log.
             throw SNError.malformedResponse("not the service's JSON: \(SNError.shape(of: data))")
         }
+
         let code = envelope.errorCode?.trimmingCharacters(in: .whitespaces) ?? ""
         // `success` is the answer; a missing one is read as success only where
         // nothing says otherwise, because one private-cloud answer omits it.
         let succeeded = envelope.success?.value ?? code.isEmpty
+
         guard succeeded else {
             throw SNError.fromEnvelope(code: envelope.errorCode, message: envelope.errorMsg)
         }
+
         do {
             return try decoder.decode(Payload.self, from: data)
         } catch {
@@ -195,9 +225,13 @@ final class SNChannel: Sendable {
         }
     }
 
+    /// The `success`, `errorCode` and `errorMsg` fields every answer carries.
     private struct Envelope: Decodable {
+        /// The service's success flag; a missing one counts as success only when there is no error code.
         let success: WireFlag?
+        /// The service's error code, mapped to an `SNError` when the call failed.
         let errorCode: String?
+        /// The service's error text, kept in the thrown error.
         let errorMsg: String?
     }
 
@@ -220,6 +254,7 @@ struct EmptyBody: Encodable {}
 /// what it deletes in its path.
 struct NoBody: Encodable {}
 
+/// Helpers for describing an answer the channel could not use.
 extension SNError {
     /// What a body that was not what it should have been looks like — its
     /// length and what kind of document it opens as — without a word of what
@@ -227,12 +262,14 @@ extension SNError {
     /// and a token in a mangled answer stays out of the error.
     static func shape(of data: Data) -> String {
         let head = String(decoding: data.prefix(64), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-        let kind = switch head.first {
-        case "<": head.lowercased().contains("html") ? "HTML" : "XML"
-        case "{", "[": "JSON of another shape"
-        case nil: "empty"
-        default: "text"
-        }
+        let kind =
+            switch head.first {
+            case "<": head.lowercased().contains("html") ? "HTML" : "XML"
+            case "{", "[": "JSON of another shape"
+            case nil: "empty"
+            default: "text"
+            }
+
         return "\(kind), \(data.count) bytes"
     }
 }
@@ -243,8 +280,11 @@ extension SNError {
 /// An actor of its own, because the client runs calls side by side and the
 /// first several of them would otherwise each fetch a token of their own.
 actor BrowserState {
+    /// Cookies by name, as the web host last set them.
     private var cookies: [String: String] = [:]
+    /// The XSRF token the web host expects in a request header, once fetched.
     private var xsrf: String?
+    /// The fetch of the XSRF token in progress, so side-by-side calls wait for one fetch.
     private var fetching: (epoch: Int, task: Task<String, any Error>)?
 
     /// Which conversation the state belongs to. Moved by `forgetAll`, so that
@@ -264,15 +304,21 @@ actor BrowserState {
     /// the device API's.
     func prepare(_ request: URLRequest, channel: SNChannel, api: SNAPI, epoch stamp: Int) async throws -> URLRequest {
         guard stamp == epoch else { throw SNError.notLoggedIn }
+
         var request = request
+
         guard api == .web else { return request }
+
         if channel.endpoints.webUsesXSRF {
             request.setValue(try await token(using: channel), forHTTPHeaderField: SNRequest.xsrfHeader)
+
             guard stamp == epoch else { throw SNError.notLoggedIn }
         }
+
         if let cookie = cookieHeader {
             request.setValue(cookie, forHTTPHeaderField: "Cookie")
         }
+
         return request
     }
 
@@ -282,27 +328,36 @@ actor BrowserState {
     /// handshake set one — the half the server compares against.
     private func token(using channel: SNChannel) async throws -> String {
         if let xsrf { return xsrf }
+
         let started = epoch
         let task: Task<String, any Error>
+
         if let fetching, fetching.epoch == started {
             task = fetching.task
         } else {
             task = Task { try await channel.fetchXSRF(epoch: started) }
             fetching = (started, task)
         }
+
         let fetched: String
+
         do {
             fetched = try await task.value
         } catch {
             if fetching?.epoch == started, fetching?.task == task { fetching = nil }
+
             throw error
         }
+
         if fetching?.epoch == started, fetching?.task == task { fetching = nil }
+
         // Kept only for the conversation it was fetched in. A caller from
         // before a logout still gets a token to finish its request with; the
         // state does not.
         guard started == epoch else { return fetched }
+
         if xsrf == nil { xsrf = fetched }
+
         return xsrf ?? fetched
     }
 
@@ -311,15 +366,18 @@ actor BrowserState {
     /// the service rotates it.
     func absorb(_ response: HTTPURLResponse, epoch stamp: Int) {
         guard stamp == epoch, let url = response.url else { return }
+
         let headers = response.allHeaderFields.reduce(into: [String: String]()) { fields, field in
             fields[String(describing: field.key)] = String(describing: field.value)
         }
+
         for cookie in HTTPCookie.cookies(withResponseHeaderFields: headers, for: url) {
             if let expires = cookie.expiresDate, expires < Date() {
                 cookies[cookie.name] = nil
             } else {
                 cookies[cookie.name] = cookie.value
             }
+
             if cookie.name == SNRequest.xsrfCookie {
                 // A deletion invalidates the matching request header as well.
                 xsrf = cookies[cookie.name].flatMap { $0.isEmpty ? nil : $0 }
@@ -327,8 +385,11 @@ actor BrowserState {
         }
     }
 
+    /// Drops the XSRF token and its cookie after the server refused it, but only for the conversation `stamp`
+    /// belongs to.
     func forgetXSRF(epoch stamp: Int) {
         guard stamp == epoch else { return }
+
         xsrf = nil
         cookies[SNRequest.xsrfCookie] = nil
     }
@@ -345,12 +406,14 @@ actor BrowserState {
         return epoch
     }
 
+    /// The value of the cookie `name`, or `nil` when none is held.
     func cookie(_ name: String) -> String? { cookies[name] }
 
     /// The `Cookie` header for a request of conversation `stamp`, or why it
     /// may have none: the conversation has ended.
     func cookieHeader(epoch stamp: Int) throws -> String? {
         guard stamp == epoch else { throw SNError.notLoggedIn }
+
         return cookieHeader
     }
 
@@ -358,6 +421,7 @@ actor BrowserState {
     /// thing.
     var cookieHeader: String? {
         guard !cookies.isEmpty else { return nil }
+
         return cookies.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
     }
 }

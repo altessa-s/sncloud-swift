@@ -3,36 +3,43 @@
 // found in the LICENSE file.
 
 import Foundation
-@testable import SNCloud
 import Testing
+
+@testable import SNCloud
 
 /// The moment every change in these suites is made at.
 private let fixedNow = Date(timeIntervalSince1970: 1_780_000_000)
 
+/// Returns a task client on a logged-in session over the scripted transport, with its clock fixed at `fixedNow`.
 private func taskClient(_ transport: ScriptedTransport) -> SNTaskClient {
     let secrets = InMemorySecrets([.accessToken: liveToken, .account: "a@example.com", .clientID: testClientID])
     let session = SNSession(endpoints: .official, transport: transport, secrets: secrets, sleeper: RecordingSleeper())
     return SNTaskClient(session: session, now: { fixedNow })
 }
 
+/// Task row for an open task in the Inbox list, with an empty detail, an empty recurrence and sort order fields.
 private let openTask = #"""
-{"taskId":"9b2c1f0e5d4a3b2c1d0e9f8a7b6c5d4e","taskListId":"1","title":"Call the bank","detail":"",
- "lastModified":946685000000,"recurrence":"","isReminderOn":"N","status":"needsAction","importance":"",
- "dueTime":0,"completedTime":946684900000,"links":null,"isDeleted":"N","sort":3,"planerSort":1,
- "sortTime":946685000000,"scheduleRecurTask":[]}
-"""#
+    {"taskId":"9b2c1f0e5d4a3b2c1d0e9f8a7b6c5d4e","taskListId":"1","title":"Call the bank","detail":"",
+     "lastModified":946685000000,"recurrence":"","isReminderOn":"N","status":"needsAction","importance":"",
+     "dueTime":0,"completedTime":946684900000,"links":null,"isDeleted":"N","sort":3,"planerSort":1,
+     "sortTime":946685000000,"scheduleRecurTask":[]}
+    """#
 
+/// Task row for a completed task in the work list, with a detail, a link and a string timestamp.
 private let doneTask = #"""
-{"taskId":"b1","taskListId":"work","title":"Ship it","detail":"before Friday","lastModified":"946685002000",
- "isReminderOn":"Y","status":"completed","dueTime":946686000000,"completedTime":946685002000,
- "links":"eyJhcHBOYW1lIjoibm90ZSJ9","isDeleted":"N"}
-"""#
+    {"taskId":"b1","taskListId":"work","title":"Ship it","detail":"before Friday","lastModified":"946685002000",
+     "isReminderOn":"Y","status":"completed","dueTime":946686000000,"completedTime":946685002000,
+     "links":"eyJhcHBOYW1lIjoibm90ZSJ9","isDeleted":"N"}
+    """#
 
+/// Pins that tasks are read across pages by following the next page token, and the row fields decode to a task.
 @Test("The tasks are read across pages, with the service's own token names")
 func listsTasksAcrossPages() async throws {
     let transport = ScriptedTransport([
         .ok(#""nextPageToken":"2","nextSyncToken":null,"scheduleTask":[\#(openTask)]"#),
-        .ok(#""nextPageToken":null,"nextSyncToken":946686000000,"scheduleTask":[\#(doneTask),{"taskId":"gone","title":"x","isDeleted":"Y"}]"#),
+        .ok(
+            #""nextPageToken":null,"nextSyncToken":946686000000,"scheduleTask":[\#(doneTask),{"taskId":"gone","title":"x","isDeleted":"Y"}]"#
+        ),
     ])
     let tasks = try await taskClient(transport).tasks()
 
@@ -65,6 +72,7 @@ func listsTasksAcrossPages() async throws {
     #expect(done.links == "eyJhcHBOYW1lIjoibm90ZSJ9")
 }
 
+/// Pins that a repeated page token stops the listing with an error after two calls.
 @Test("A page token that comes round again stops the listing")
 func refusesARepeatedPageToken() async throws {
     let transport = ScriptedTransport([
@@ -75,6 +83,8 @@ func refusesARepeatedPageToken() async throws {
     #expect(transport.calls.count == 2)
 }
 
+/// Pins that creating a task sends no identifier, writes `0` for a missing due date and returns the identifier the
+/// service assigned.
 @Test("A new task goes out without an identifier and comes back with the service's")
 func createsATask() async throws {
     let transport = ScriptedTransport([.ok(#""taskId":"c0ffee""#)])
@@ -98,6 +108,7 @@ func createsATask() async throws {
     #expect(made.modified == fixedNow)
 }
 
+/// Pins that updating a task sends every field, including unchanged ones, with the completed time left out.
 @Test("An update sends the whole task, since the service overwrites what is left out")
 func updatesTheWholeTask() async throws {
     let transport = ScriptedTransport([
@@ -127,6 +138,7 @@ func updatesTheWholeTask() async throws {
     #expect(body["lastModified"] as? Int64 == 1_780_000_000_000)
 }
 
+/// Pins that deleting a task or list uses DELETE on the identifier's path with no request body.
 @Test("A delete names the task in its path and carries no body")
 func deletesATask() async throws {
     let transport = ScriptedTransport([.ok(), .ok()])
@@ -142,6 +154,7 @@ func deletesATask() async throws {
     #expect(transport.calls[1].url?.path == "/api/file/schedule/group/work")
 }
 
+/// Pins that an identifier containing path separators, or an empty one, is refused before any request is sent.
 @Test("An identifier that could step out of its path component is not sent")
 func refusesAnIdentifierThatIsAPath() async throws {
     let transport = ScriptedTransport([])
@@ -151,6 +164,7 @@ func refusesAnIdentifierThatIsAPath() async throws {
     #expect(transport.calls.isEmpty)
 }
 
+/// Pins that a delete answered with a 503 is sent once and not retried.
 @Test("A deleted task is not retried after a server error: it may have gone")
 func doesNotRetryADelete() async throws {
     let transport = ScriptedTransport([.init(status: 503)])
@@ -158,18 +172,25 @@ func doesNotRetryADelete() async throws {
     #expect(transport.calls.count == 1)
 }
 
+/// List row for the Inbox list.
 private let inboxList = #"""
-{"taskListId":"1","userId":5,"title":"Inbox","lastModified":0,"isDeleted":"N","createTime":946684800000}
-"""#
+    {"taskListId":"1","userId":5,"title":"Inbox","lastModified":0,"isDeleted":"N","createTime":946684800000}
+    """#
 
+/// Pins that lists are paged by number and that creating, renaming and reading a list use the group path, keeping the
+/// identifier the service returns.
 @Test("Lists are paged by number and made with the service's answer for a name")
 func readsAndMakesLists() async throws {
     let transport = ScriptedTransport([
         .ok(#""pageToken":"2","scheduleTaskGroup":[\#(inboxList)]"#),
-        .ok(#""pageToken":null,"scheduleTaskGroup":[{"taskListId":"work","title":"Work","lastModified":946685000000,"isDeleted":"N"}]"#),
+        .ok(
+            #""pageToken":null,"scheduleTaskGroup":[{"taskListId":"work","title":"Work","lastModified":946685000000,"isDeleted":"N"}]"#
+        ),
         .ok(#""taskListId":"work0""#),
         .ok(),
-        .ok(#""taskListId":"work0","title":"Office","lastModified":1780000000000,"isDeleted":"N","createTime":1780000000000"#),
+        .ok(
+            #""taskListId":"work0","title":"Office","lastModified":1780000000000,"isDeleted":"N","createTime":1780000000000"#
+        ),
     ])
     let client = taskClient(transport)
 
@@ -198,6 +219,7 @@ func readsAndMakesLists() async throws {
     #expect(read.title == "Office")
 }
 
+/// Pins that an unknown-list refusal from the service is reported as a not-found error with its code.
 @Test("A list that is not there is notFound")
 func readsTheToDoErrorCodes() async throws {
     let transport = ScriptedTransport([.refused("E0328", "The task group does not exist")])
@@ -206,6 +228,7 @@ func readsTheToDoErrorCodes() async throws {
     }
 }
 
+/// Pins that a task appearing on two pages is returned once, with its later content.
 @Test("A task that moved to a later page while the pages were read is kept once, as last seen")
 func dropsATaskSeenTwice() async throws {
     let moved = openTask.replacingOccurrences(of: "Call the bank", with: "Call the bank today")
@@ -218,6 +241,7 @@ func dropsATaskSeenTwice() async throws {
     #expect(tasks[1].title == "Call the bank today")
 }
 
+/// Pins that a task with no recurrence is sent with an empty recurrence string.
 @Test("A task without a rule is sent with an empty one, so that an update can drop a rule")
 func sendsAnEmptyRecurrence() async throws {
     let transport = ScriptedTransport([.ok(#""taskId":null"#)])
@@ -225,6 +249,7 @@ func sendsAnEmptyRecurrence() async throws {
     #expect((transport.calls[0].jsonBody["recurrence"] as? String)?.isEmpty == true)
 }
 
+/// Pins that to-do requests carry a `channel` header built from the token, platform and client identifier.
 @Test("To-do calls carry `channel`, so the change feed does not announce this installation's own changes back")
 func sendsTheChannelHeader() async throws {
     let transport = ScriptedTransport([.ok()])
@@ -233,28 +258,32 @@ func sendsTheChannelHeader() async throws {
     #expect(channel.hasPrefix("\(liveToken)_\(SNDeviceIdentity.currentPlatform)\(testClientID)_"))
 }
 
+/// Pins that a recurring task keeps its non-deleted occurrences with their fields and drops a deleted one.
 @Test("A recurring task's kept-apart occurrences are read with it; a deleted one is not")
 func readsOccurrences() async throws {
     let recurring = #"""
-    {"taskId":"r1","taskListId":"work","title":"Water the plants","recurrence":"RRULE:FREQ=WEEKLY","status":"needsAction",
-     "dueTime":946686000000,"isDeleted":"N","scheduleRecurTask":[
-      {"taskId":"o1","recurrenceId":"r1","taskListId":"work","userId":7,"lastModified":946685002000,"dueTime":946686000000,
-       "completedTime":946685002000,"status":"completed","isDeleted":"N","sort":2},
-      {"taskId":"o2","recurrenceId":"r1","userId":7,"status":"needsAction","isDeleted":"Y"}]}
-    """#
+        {"taskId":"r1","taskListId":"work","title":"Water the plants","recurrence":"RRULE:FREQ=WEEKLY","status":"needsAction",
+         "dueTime":946686000000,"isDeleted":"N","scheduleRecurTask":[
+          {"taskId":"o1","recurrenceId":"r1","taskListId":"work","userId":7,"lastModified":946685002000,"dueTime":946686000000,
+           "completedTime":946685002000,"status":"completed","isDeleted":"N","sort":2},
+          {"taskId":"o2","recurrenceId":"r1","userId":7,"status":"needsAction","isDeleted":"Y"}]}
+        """#
     let transport = ScriptedTransport([.ok(#""nextPageToken":null,"scheduleTask":[\#(recurring)]"#)])
     let task = try #require(try await taskClient(transport).tasks().first)
 
     #expect(task.recurrence == "RRULE:FREQ=WEEKLY")
-    #expect(task.occurrences == [
-        SNTaskOccurrence(
-            id: "o1", taskID: "r1", listID: "work", isCompleted: true, due: Date(timeIntervalSince1970: 946_686_000),
-            completed: Date(timeIntervalSince1970: 946_685_002), modified: Date(timeIntervalSince1970: 946_685_002),
-            order: SNTaskOrder(sort: 2)
-        ),
-    ])
+    #expect(
+        task.occurrences == [
+            SNTaskOccurrence(
+                id: "o1", taskID: "r1", listID: "work", isCompleted: true,
+                due: Date(timeIntervalSince1970: 946_686_000),
+                completed: Date(timeIntervalSince1970: 946_685_002), modified: Date(timeIntervalSince1970: 946_685_002),
+                order: SNTaskOrder(sort: 2)
+            )
+        ])
 }
 
+/// Pins that a due date outside the signed millisecond range makes the update fail before any request is sent.
 @Test("A date outside the signed millisecond range fails before the task is sent")
 func unrepresentableTaskDate() async throws {
     let script = ScriptedTransport([])

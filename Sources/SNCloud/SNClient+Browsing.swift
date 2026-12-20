@@ -25,7 +25,11 @@ extension SNClient {
         try await list(folder, order: order, ascending: ascending, generation: session.loginGeneration())
     }
 
-    private func list(_ folder: SNFileID, order: SNSortOrder, ascending: Bool, generation: Int) async throws -> [SNEntry] {
+    /// The listing of `folder` for a login generation already taken, so a caller that
+    /// holds one generation across several calls keeps it.
+    private func list(_ folder: SNFileID, order: SNSortOrder, ascending: Bool, generation: Int) async throws
+        -> [SNEntry]
+    {
         try await pages(generation: generation) { page, generation in
             let answer = try await authorized(
                 SNPath.list,
@@ -103,14 +107,20 @@ extension SNClient {
     ) async throws -> [Item] {
         let generation = if let fixed { fixed } else { await session.loginGeneration() }
         var all: [Item] = []
+
         for page in 1...Self.pageCeiling {
             let (entries, total, pages) = try await fetch(page, generation)
             all += entries
+
             if entries.isEmpty { return all }
+
             if let total, Int64(all.count) >= total { return all }
+
             if let pages, Int64(page) >= pages { return all }
+
             if entries.count < Self.pageSize, total == nil, pages == nil { return all }
         }
+
         throw SNError.malformedResponse("the listing ran past \(Self.pageCeiling) pages")
     }
 
@@ -129,9 +139,11 @@ extension SNClient {
             generation: generation
         )
         let entries = try await list(parent, order: .name, ascending: true, generation: generation)
+
         guard let folder = entries.first(where: { $0.isFolder && $0.name == name }) else {
             throw SNError.malformedResponse("the new folder \(name) is not in its parent's listing")
         }
+
         return folder
     }
 
@@ -139,12 +151,14 @@ extension SNClient {
     /// the service asks for it, and every entry has to be in that one folder.
     public func delete(_ ids: [SNFileID], from parent: SNFileID) async throws {
         guard !ids.isEmpty else { return }
+
         try await authorized(SNPath.delete, body: DeleteRequest(idList: ids, directoryId: parent), changes: true)
     }
 
     /// Move entries out of `parent` into `destination`.
     public func move(_ ids: [SNFileID], from parent: SNFileID, to destination: SNFileID) async throws {
         guard !ids.isEmpty else { return }
+
         try await authorized(
             SNPath.move,
             body: TransferRequest(idList: ids, directoryId: parent, goDirectoryId: destination),
@@ -156,6 +170,7 @@ extension SNClient {
     /// most a thousand at once.
     public func copy(_ ids: [SNFileID], from parent: SNFileID, to destination: SNFileID) async throws {
         guard !ids.isEmpty else { return }
+
         try await authorized(
             SNPath.copy,
             body: TransferRequest(idList: ids, directoryId: parent, goDirectoryId: destination),
@@ -190,68 +205,110 @@ extension SNClient {
 
 // MARK: - Wire shapes
 
+/// Body of a folder listing: which folder, the sort, and one page of it.
 private struct ListRequest: Encodable {
+    /// The folder to list.
     let directoryId: SNFileID
+    /// The sort key, as the service spells it.
     let order: String
+    /// `asc` or `desc`.
     let sequence: String
+    /// The page to return, from 1.
     let pageNo: Int
+    /// How many entries a page holds.
     let pageSize: Int
 }
 
+/// Body of a search by name: the text, the sort, and one page of results.
 private struct SearchRequest: Encodable {
+    /// The text the entry names must contain.
     let fileName: String
+    /// The sort key, as the service spells it.
     let order: String
+    /// `asc` or `desc`.
     let sequence: String
+    /// The page to return, from 1.
     let pageNo: Int
+    /// How many entries a page holds.
     let pageSize: Int
 }
 
+/// One page of a folder listing.
 private struct ListAnswer: Decodable {
+    /// How many entries the folder holds in all.
     let total: WireInt64?
+    /// How many pages the listing has.
     let pages: WireInt64?
+    /// The entries of this page.
     let userFileVOList: [SNEntry]?
 }
 
+/// One page of search results.
 private struct SearchAnswer: Decodable {
+    /// How many entries match in all.
     let total: WireInt64?
+    /// The matching entries of this page.
     let userFileSearchVOList: [SNEntry]?
 }
 
+/// Body of a folder creation: the new name and the folder to put it in.
 private struct FolderRequest: Encodable {
+    /// The name of the new folder.
     let fileName: String
+    /// The folder it is created in.
     let directoryId: SNFileID
 }
 
+/// Body of a deletion.
 private struct DeleteRequest: Encodable {
+    /// The entries to delete.
     let idList: [SNFileID]
+    /// The folder they are in.
     let directoryId: SNFileID
 }
 
+/// Body of a move or a copy.
 private struct TransferRequest: Encodable {
+    /// The entries to move or copy.
     let idList: [SNFileID]
+    /// The folder they are in now.
     let directoryId: SNFileID
+    /// The folder they go to.
     let goDirectoryId: SNFileID
 }
 
+/// Body of a rename.
 private struct RenameRequest: Encodable {
+    /// The entry to rename.
     let id: SNFileID
+    /// The new name.
     let newName: String
 }
 
+/// Body of a request for the folders among some entries.
 private struct FoldersRequest: Encodable {
+    /// The folder the entries are in.
     let directoryId: SNFileID
+    /// The entries to look at.
     let idList: [SNFileID]
 }
 
+/// Answer to a request for folders.
 private struct FoldersAnswer: Decodable {
+    /// The folders found.
     let folderVOList: [SNFolder]?
 }
 
+/// Body of the calls that take only an identifier.
 struct IDRequest: Encodable {
+    /// The entry the call is about.
     let id: SNFileID
 }
 
+/// Answer to a request for an entry's location.
 private struct PathAnswer: Decodable {
+    /// The names from the root, joined with slashes.
     let path: String?
+    /// The identifiers from the root, joined with slashes.
     let idPath: String?
 }

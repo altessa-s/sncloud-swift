@@ -24,10 +24,12 @@ enum Digests {
         sha256(md5(Data(password.utf8)) + randomCode)
     }
 
+    /// The MD5 of `data` as lowercase hex.
     static func md5(_ data: Data) -> String {
         hex(Insecure.MD5.hash(data: data))
     }
 
+    /// The SHA-256 of `text`'s UTF-8 bytes as lowercase hex.
     static func sha256(_ text: String) -> String {
         hex(SHA256.hash(data: Data(text.utf8)))
     }
@@ -43,21 +45,28 @@ enum Digests {
     /// and how many bytes there were, which is fewer at the end of the file.
     static func md5(ofFile file: URL, offset: Int64, length: Int64) throws -> (md5: String, size: Int64) {
         let handle = try FileHandle(forReadingFrom: file)
+
         defer { try? handle.close() }
+
         try handle.seek(toOffset: UInt64(offset))
         var hasher = Insecure.MD5()
         var size: Int64 = 0
+
         while size < length,
-              let slice = try handle.read(upToCount: Int(min(Int64(sliceSize), length - size))),
-              !slice.isEmpty {
+            let slice = try handle.read(upToCount: Int(min(Int64(sliceSize), length - size))),
+            !slice.isEmpty
+        {
             hasher.update(data: slice)
             size += Int64(slice.count)
         }
+
         return (hex(hasher.finalize()), size)
     }
 
+    /// How many bytes of a file are read at a time while hashing.
     static let sliceSize = 1024 * 1024
 
+    /// Formats a digest as lowercase hex, two digits per byte.
     private static func hex(_ digest: some Sequence<UInt8>) -> String {
         digest.map { String(format: "%02x", $0) }.joined()
     }
@@ -70,27 +79,38 @@ enum Digests {
 /// check it anyway. What it buys is a session that knows it is over without
 /// spending a request to be told.
 enum AccessTokenClaims {
+    /// When the token expires, read from its `exp` claim in seconds or milliseconds; `nil` when it has none or is
+    /// not a JWT.
     static func expiry(of token: String) -> Date? {
         let parts = token.split(separator: ".", omittingEmptySubsequences: false)
+
         guard parts.count == 3, let payload = base64URL(String(parts[1])),
-              let object = try? JSONSerialization.jsonObject(with: payload) as? [String: Any],
-              let raw = object["exp"]
+            let object = try? JSONSerialization.jsonObject(with: payload) as? [String: Any],
+            let raw = object["exp"]
         else { return nil }
-        let number: Double? = switch raw {
-        case let value as NSNumber: value.doubleValue
-        case let value as String: Double(value)
-        default: nil
-        }
+
+        let number: Double? =
+            switch raw {
+            case let value as NSNumber: value.doubleValue
+            case let value as String: Double(value)
+            default: nil
+            }
+
         guard var seconds = number, seconds > 0 else { return nil }
+
         // One client guards against milliseconds here, and so does this one: a
         // value past 1e11 seconds is the year 5138.
         if seconds > 1e11 { seconds /= 1000 }
+
         return Date(timeIntervalSince1970: seconds)
     }
 
+    /// Decodes base64url text, restoring the `+`, `/` and `=` padding the standard alphabet needs.
     private static func base64URL(_ text: String) -> Data? {
         var base64 = text.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+
         while !base64.count.isMultiple(of: 4) { base64 += "=" }
+
         return Data(base64Encoded: base64)
     }
 }

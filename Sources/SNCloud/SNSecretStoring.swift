@@ -33,8 +33,9 @@ public enum SNSecret: String, Sendable, CaseIterable {
     case clientID = "clientID"
 }
 
-// Equality spelled out rather than synthesised; see `SNError`.
+/// Equality spelled out rather than synthesised; see `SNError`.
 extension SNSecret {
+    /// Two secrets are equal when their raw values, the Keychain account names, are equal.
     public static func == (lhs: SNSecret, rhs: SNSecret) -> Bool {
         lhs.rawValue == rhs.rawValue
     }
@@ -48,8 +49,11 @@ extension SNSecret {
 /// both protocols would otherwise have two overloads of each, and a leading dot
 /// could be either vocabulary's.
 public protocol SNSecretStoring: Sendable {
+    /// The stored value for `which`, or `nil` when nothing is kept.
     func secret(_ which: SNSecret) throws -> String?
+    /// Stores `value` for `which`, replacing any earlier one.
     func keep(_ value: String, as which: SNSecret) throws
+    /// Removes the value for `which`; absent values are not an error.
     func discard(_ which: SNSecret) throws
 }
 // swiftlint:enable redundant_string_enum_value
