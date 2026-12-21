@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 import Foundation
+import Synchronization
 import Testing
 
 @testable import SNCloud
@@ -231,4 +232,55 @@ func unrepresentableSessionStart() async throws {
     let session = SNSession(
         secrets: InMemorySecrets([.accessToken: liveToken]), now: { Date(timeIntervalSince1970: 1e20) })
     await #expect(throws: SNError.self) { _ = try await session.socketCredentials() }
+}
+
+/// A secret store whose `discard` always fails, standing in for a Keychain
+/// that refuses to delete an item.
+private final class StickySecrets: SNSecretStoring {
+    /// Every value ever kept, by kind; nothing is ever taken out of it.
+    private let storage: Mutex<[SNSecret: String]>
+
+    /// Starts the store with `initial` already in it, so a test can begin
+    /// logged in without a login exchange.
+    init(_ initial: [SNSecret: String]) {
+        storage = Mutex(initial)
+    }
+
+    /// Reads like a working store: whatever was kept, deleted or not.
+    func secret(_ which: SNSecret) throws -> String? {
+        storage.withLock { $0[which] }
+    }
+
+    /// Writes like a working store, replacing what was kept before.
+    func keep(_ value: String, as which: SNSecret) throws {
+        storage.withLock { $0[which] = value }
+    }
+
+    /// Refuses every delete with a permission error and keeps the value, as
+    /// a Keychain that will not remove an item does.
+    func discard(_ which: SNSecret) throws {
+        throw CocoaError(.fileWriteNoPermission)
+    }
+}
+
+/// Refuses a live token on a store that cannot delete it. Pins that
+/// `invalidate` reports the failure, that the token stays in the store, and
+/// that the session still treats it as gone: not logged in, and no token
+/// handed to the next call. A store that can delete reports success.
+@Test("A refused token the store cannot delete is still never sent again")
+func aRefusedTokenTheStoreKeepsIsNotReused() async throws {
+    let secrets = StickySecrets([.accessToken: liveToken, .account: "a@example.com"])
+    let session = SNSession(transport: ScriptedTransport([]), secrets: secrets)
+    #expect(try await session.accessToken() == liveToken)
+
+    #expect(await session.invalidate(liveToken) == false, "a failed discard was reported as a drop")
+    #expect(try secrets.secret(.accessToken) == liveToken)
+    #expect(try await !session.isLoggedIn)
+    #expect(try await session.expiry == nil)
+    await #expect(throws: SNError.notLoggedIn) { _ = try await session.accessToken() }
+
+    let deleting = InMemorySecrets([.accessToken: liveToken])
+    let other = SNSession(transport: ScriptedTransport([]), secrets: deleting)
+    #expect(await other.invalidate(liveToken))
+    #expect(try deleting.secret(.accessToken) == nil)
 }

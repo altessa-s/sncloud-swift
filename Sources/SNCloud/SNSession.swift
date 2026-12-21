@@ -58,6 +58,12 @@ public actor SNSession {
     /// The token in memory, so a call does not read the store each time.
     private var cachedToken: String?
 
+    /// The last token the service refused. It is never handed out again, even
+    /// when the store could not be made to forget it: a store whose `discard`
+    /// failed still holds it, and reading it back would send a token this
+    /// session already knows is dead.
+    private var refusedToken: String?
+
     /// A login the service wants confirmed by email, between `logIn` and
     /// `verify(code:)`.
     private var pending: PendingVerification?
@@ -148,7 +154,7 @@ public actor SNSession {
         get throws {
             guard let token = try cachedToken ?? secrets.secret(.accessToken) else { return false }
 
-            return Self.isUsable(token, at: now())
+            return token != refusedToken && Self.isUsable(token, at: now())
         }
     }
 
@@ -157,10 +163,13 @@ public actor SNSession {
         get throws { try secrets.secret(.account) }
     }
 
-    /// When the token in hand stops being accepted, where it says.
+    /// When the token in hand stops being accepted, where it says. `nil` for
+    /// a token the service has already refused, which is not in hand at all.
     public var expiry: Date? {
         get throws {
-            guard let token = try cachedToken ?? secrets.secret(.accessToken) else { return nil }
+            guard let token = try cachedToken ?? secrets.secret(.accessToken), token != refusedToken else {
+                return nil
+            }
 
             return AccessTokenClaims.expiry(of: token)
         }
@@ -436,12 +445,23 @@ public actor SNSession {
     func accessToken() throws -> String {
         if let cachedToken, Self.isUsable(cachedToken, at: now()) { return cachedToken }
 
-        guard let stored = try secrets.secret(.accessToken) else { throw SNError.notLoggedIn }
+        guard let stored = try secrets.secret(.accessToken), stored != refusedToken else {
+            throw SNError.notLoggedIn
+        }
 
         guard Self.isUsable(stored, at: now()) else {
             // Dead by its own word: kept, it would be sent and refused on every
-            // call until somebody noticed.
-            try? secrets.discard(.accessToken)
+            // call until somebody noticed. A store that cannot forget it is
+            // harmless — the next call reads it, finds it expired again and
+            // sends nothing — but is worth a line.
+            do {
+                try secrets.discard(.accessToken)
+            } catch {
+                Log.supernote.error(
+                    "expired access token could not be removed from the store: \(String(describing: error), .public)"
+                )
+            }
+
             cachedToken = nil
             throw SNError.sessionExpired
         }
@@ -450,19 +470,36 @@ public actor SNSession {
         return stored
     }
 
-    /// Drop `refused` after the service turned it down.
+    /// Drop `refused` after the service turned it down, and say whether the
+    /// store no longer holds it.
     ///
     /// Only that token: the client runs calls side by side, and a login that
     /// completed between a refusal going out and coming back put a new token in
     /// the store which this refusal is not about.
-    func invalidate(_ refused: String) {
+    ///
+    /// `false` when the store could not be read or could not forget the token.
+    /// The session stops using it either way — `refusedToken` keeps the next
+    /// call from reading it back — but a token left in the Keychain is the
+    /// store's failure to report, not a drop to log as done.
+    @discardableResult
+    func invalidate(_ refused: String) -> Bool {
         if cachedToken == refused { cachedToken = nil }
 
-        if (try? secrets.secret(.accessToken)) == refused {
-            try? secrets.discard(.accessToken)
+        refusedToken = refused
+
+        do {
+            if try secrets.secret(.accessToken) == refused {
+                try secrets.discard(.accessToken)
+            }
+        } catch {
+            Log.supernote.error(
+                "access token refused by the service, but the store kept it: \(String(describing: error), .public)"
+            )
+            return false
         }
 
         Log.supernote.info("access token refused by the service: dropped")
+        return true
     }
 
     // MARK: - Inside
@@ -671,6 +708,10 @@ extension SNSession {
         try secrets.keep(account, as: .account)
         try secrets.keep(token, as: .accessToken)
         cachedToken = token
+
+        // The service has just issued it, so it is good whatever it was before.
+        if refusedToken == token { refusedToken = nil }
+
         Log.supernote.info("logged in, access token \(token, .secret)")
     }
 }
