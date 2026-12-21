@@ -49,35 +49,35 @@ struct Transfers {
             policy: channel.policy, sleeper: channel.sleeper, retrying: channel.policy.shouldRetry
         ) {
             let (file, response) = try await transport.download(request, limitBytes: limit, onProgress: onProgress)
+            var accepted = false
 
-            do {
-                try Self.storageAccepted(response, url: url)
+            // One cleanup for this attempt: whichever check refuses the
+            // answer, its file goes before the error leaves.
+            defer { if !accepted { try? FileManager.default.removeItem(at: file) } }
 
-                if let range { try Self.served(range, response: response, file: file) }
-            } catch {
-                try? FileManager.default.removeItem(at: file)
-                throw error
-            }
+            try Self.storageAccepted(response, url: url)
 
+            if let range { try Self.served(range, response: response, file: file) }
+
+            accepted = true
             return file
         }
 
         guard range == nil, let expected = expected?.lowercased(), !expected.isEmpty else { return file }
 
-        let actual: String
+        var verified = false
 
-        do {
-            actual = try Digests.md5(ofFile: file).md5
-        } catch {
-            try? FileManager.default.removeItem(at: file)
-            throw error
-        }
+        // One cleanup for the checksum: a file that could not be read or did
+        // not match is removed, however the check ended.
+        defer { if !verified { try? FileManager.default.removeItem(at: file) } }
+
+        let actual = try Digests.md5(ofFile: file).md5
 
         guard actual == expected else {
-            try? FileManager.default.removeItem(at: file)
             throw SNError.checksumMismatch(expected: expected, actual: actual)
         }
 
+        verified = true
         return file
     }
 
@@ -274,7 +274,9 @@ struct Transfers {
             let declared = ContentRange(header)
         else { throw SNError.malformedResponse("asked for bytes \(range), the answer named no range it served") }
 
-        let size = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? -1
+        // -1 for a size that cannot be read: no served range has that
+        // length, so the check below refuses it.
+        let size = fileSize(of: file) ?? -1
         let reachesEnd = declared.total.map { declared.last == $0 - 1 } ?? false
 
         guard declared.first == range.lowerBound,

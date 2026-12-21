@@ -111,6 +111,7 @@ final class UploadSender: NSObject, URLSessionDataDelegate, Sendable {
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
         let failure: SNError?
+
         if !(response is HTTPURLResponse) {
             failure = .malformedResponse("response is not HTTP")
         } else if response.expectedContentLength > Int64(SNURLSessionTransport.bodyLimit) {

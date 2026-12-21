@@ -89,3 +89,12 @@ extension FileHandle {
         }
     }
 }
+
+/// The size of the file at `url` in bytes, or `nil` when it cannot be read.
+///
+/// `nil` rather than a stand-in number, so that each caller says at the call
+/// site what an unreadable size means to it: a log line can print zero, a
+/// progress report may need a value no real file has.
+func fileSize(of url: URL) -> Int64? {
+    (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
+}
