@@ -160,7 +160,8 @@ func readsAndAcknowledgesAnnouncements() async throws {
          {"messageType":"ADDFOLDER","fileType":"FOLDE","id":7,"newName":"Archive","directoryId":5}]}
         """#
     let tasks =
-        #"{"code":"200","msgType":"TASK-SYN","data":[{"messageType":"QUERY","taskListId":"1","taskId":"c0ffee","timestamp":946684802000}]}"#
+        #"{"code":"200","msgType":"TASK-SYN","data":[{"messageType":"QUERY","taskListId":"1","taskId":"c0ffee","#
+        + #""timestamp":946684802000}]}"#
     let digests = #"""
         {"code":"200","msgType":"DIGEST-SYN","data":[
          {"messageType":"ADD_DIGEST","dataType":"2","id":900000000000000003,"parentUniqueIdentifier":"g-1"}]}
@@ -254,6 +255,8 @@ final class QuietSocket: SNWebSocket, SNWebSocketConnecting {
         var closed = false
         /// The pending read, if any, waiting for a frame or a close.
         var waiter: CheckedContinuation<String?, Never>?
+        /// The tests waiting in `untilClosed` for the close to happen.
+        var closeWatchers: [CheckedContinuation<Void, Never>] = []
     }
 
     /// The frames, the closed flag and the waiting read under a single lock.
@@ -269,6 +272,22 @@ final class QuietSocket: SNWebSocket, SNWebSocketConnecting {
 
     /// Whether the socket has been closed.
     var isClosed: Bool { state.withLock { $0.closed } }
+
+    /// Returns once the socket has been closed: at once if it already is,
+    /// otherwise when `close()` runs. The check and the wait share the lock,
+    /// so a close cannot fall between them.
+    func untilClosed() async {
+        await withCheckedContinuation { continuation in
+            let closedAlready = state.withLock { value -> Bool in
+                if value.closed { return true }
+
+                value.closeWatchers.append(continuation)
+                return false
+            }
+
+            if closedAlready { continuation.resume() }
+        }
+    }
 
     /// Returns this socket as the open connection.
     func connect(to url: URL, userAgent: String) async throws -> any SNWebSocket { self }
@@ -294,16 +313,22 @@ final class QuietSocket: SNWebSocket, SNWebSocketConnecting {
         }
     }
 
-    /// Marks the socket closed and wakes a waiting read with nil.
+    /// Marks the socket closed, wakes a waiting read with nil and wakes every
+    /// test waiting in `untilClosed`.
     func close() async {
-        let waiter = state.withLock { value -> CheckedContinuation<String?, Never>? in
+        let (waiter, watchers) = state.withLock { value in
             value.closed = true
 
-            defer { value.waiter = nil }
+            defer {
+                value.waiter = nil
+                value.closeWatchers = []
+            }
 
-            return value.waiter
+            return (value.waiter, value.closeWatchers)
         }
         waiter?.resume(returning: nil)
+
+        for watcher in watchers { watcher.resume() }
     }
 }
 
@@ -315,17 +340,17 @@ struct WakesAtOnce: SNSleeping {
     }
 }
 
-/// Pins that dropping the stream closes the socket and wakes a read that is waiting for a frame.
-@Test("A reader that stops listening closes the connection, though no frame is coming")
+/// Pins that dropping the stream closes the socket and wakes a read that is
+/// waiting for a frame. The test waits on the socket's own close signal; the
+/// time limit is what fails it if the close never comes.
+@Test("A reader that stops listening closes the connection, though no frame is coming", .timeLimit(.minutes(1)))
 func closesWhenTheReaderStops() async throws {
     let socket = QuietSocket([openFrame, "40"])
 
     for try await change in feed(socket).changes() where change == .connected { break }
 
     // Dropping the stream cancels the feed; the close is what wakes the read.
-    for _ in 0..<100 where !socket.isClosed {
-        try await Task.sleep(for: .milliseconds(10))
-    }
+    await socket.untilClosed()
 
     #expect(socket.isClosed)
 }
