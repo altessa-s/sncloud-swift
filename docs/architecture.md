@@ -1,9 +1,7 @@
 # Architecture
 
-How the pieces fit, and why the shape is what it is. `API.md` is the protocol
-on the wire; this is the code that speaks it. The structure below was confirmed
-against the dependency graph of the package — the bridges and the clusters it
-surfaces are the ones described here.
+How the pieces fit. `API.md` is the protocol on the wire; this is the code that
+speaks it.
 
 ## Three layers, two waists
 
@@ -24,7 +22,7 @@ narrow points rather than many:
 ```
 
 - **Clients** know the protocol — which call, which fields, which quirks — and
-  nothing about the network. Each one is its own cluster in the graph.
+  nothing about the network.
 - **`SNChannel`** knows the network and nothing about the protocol: the JSON
   envelope, cookies, the XSRF handshake, the retry policy, the login epoch. Every
   client reaches the wire through `channel.call(...)`; it is the first waist.
@@ -32,10 +30,8 @@ narrow points rather than many:
   form upload, ranged downloads with a hash check. The three clients that move
   bytes hand them to `Transfers`; it is the second waist.
 
-`SNChannel` and `SNFileID` have by far the most edges in the graph. That is not
-a pair of god objects — it is the two waists showing through. `SNChannel` is the
-single I/O path; `SNFileID` is the one identifier the whole protocol is keyed
-on. Both are meant to be central.
+`SNChannel` is the single I/O path; `SNFileID` is the one identifier the whole
+protocol is keyed on. Both are central by design.
 
 ## The channel is the only door to the network
 
@@ -99,15 +95,6 @@ cancellation flag. The original error is re-thrown untouched — the cleanup nev
 hides what went wrong. The sync-lock release in `SNDeviceClient` is bracketed the
 same way, for the same reason.
 
-## What this buys
-
-- One place to change I/O, retries, logging and redaction: `SNChannel`.
-- One place to change how bytes move: `Transfers`.
-- A transport port (`SNTransporting`) and a secret-store port (`SNSecretStoring`)
-  that a host fills and a test doubles.
-- Clients that read like the protocol document, because the network and the
-  bytes are somewhere else.
-
 ## Session isolation and resource limits
 
 Authorized calls capture the browser epoch **before** asking the session for a
@@ -125,7 +112,7 @@ access token; the account name can remain as a hint for another login attempt.
 
 Paged to-do and digest rows are deduplicated before tombstones are removed, so
 the last observed deletion wins. Web listings retain their 10,000-page ceiling
-but now throw `malformedResponse` on exhaustion instead of returning partial
+throw `malformedResponse` on exhaustion instead of returning partial
 results. A listing that completes on the final allowed page still succeeds.
 
 Data requests and upload replies use a per-task data delegate on their existing
