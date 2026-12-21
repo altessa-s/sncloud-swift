@@ -90,15 +90,19 @@ public struct SNRetryPolicy: Sendable {
 
     /// The delay before attempt number `attempt` (numbered from 1). The
     /// server's `Retry-After` outranks the formula and gets no jitter, but is
-    /// held under the ceiling too.
+    /// held under the ceiling too. The arithmetic is the same as
+    /// `RetryPolicy.delay` in RMCloud, and should stay so.
     public func delay(
         beforeAttempt attempt: Int,
         retryAfter: TimeInterval?,
         random: (ClosedRange<Double>) -> Double = { .random(in: $0) }
     ) -> Duration {
         // Clamped as numbers, before any becomes a `Duration`: the header is
-        // the server's to write, and `.seconds(_:)` traps on an infinite or
-        // enormous value instead of saturating.
+        // the server's to write, and `.seconds(_:)` traps on an infinite, NaN
+        // or enormous value instead of saturating. A negative or NaN
+        // multiplier or jitter counts as zero for the same reason: a policy is
+        // the caller's to build, and nothing it holds may make a delay
+        // negative or unrepresentable.
         guard maxDelay > .zero else { return .zero }
 
         let ceiling = maxDelay.snSeconds
@@ -106,18 +110,20 @@ public struct SNRetryPolicy: Sendable {
             seconds >= ceiling ? maxDelay : .seconds(max(0, seconds))
         }
 
-        if let retryAfter, retryAfter.isFinite, retryAfter >= 0 {
+        // An explicit zero is the server saying "now", and is honoured; only
+        // a missing, unreadable or negative value leaves it to the formula.
+        if let retryAfter, retryAfter >= 0 {
             return bounded(retryAfter)
         }
 
         guard baseDelay > .zero else { return .zero }
 
         let exponent = max(2, attempt) - 2
-        let seconds = max(0, min(baseDelay.snSeconds * pow(multiplier, Double(exponent)), ceiling))
-        let spread = seconds * jitter
+        let seconds = max(0, min(baseDelay.snSeconds * pow(max(0, multiplier), Double(exponent)), ceiling))
+        let spread = seconds * max(0, jitter)
 
-        // Random sampling requires a finite, nonnegative width even for a caller-supplied policy.
-        guard spread >= 0, (spread * 2).isFinite else { return bounded(seconds) }
+        // Random sampling requires a finite width even for a caller-supplied policy.
+        guard (spread * 2).isFinite else { return bounded(seconds) }
 
         let delay = seconds + random(-spread...spread)
         return delay.isFinite ? bounded(delay) : maxDelay
