@@ -23,7 +23,10 @@ struct Commands {
     var digest: SNDigestClient { SNDigestClient(session: session) }
 
     /// Runs the named command, or exits with the usage text when it is unknown.
-    func run(_ command: String) async throws {
+    ///
+    /// One case per subcommand, which is the whole of its complexity: a table
+    /// of closures would only hide the same list.
+    func run(_ command: String) async throws {  // swiftlint:disable:this cyclomatic_complexity
         switch command {
         case "login": try await login()
         case "whoami": try await whoami()

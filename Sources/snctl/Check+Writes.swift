@@ -53,7 +53,6 @@ extension Check {
         let stamp = Date().formatted(.iso8601.year().month().day().time(includingFractionalSeconds: false))
         let name = "snctl-check-\(stamp)"
         let unique = UUID().uuidString.lowercased()
-        let text = "snctl check passage \(stamp)"
         var group: SNDigestID?
         await report.step("digest: make group \(name)") {
             group = try await digest.createGroup(named: name, uniqueIdentifier: unique)
@@ -67,6 +66,29 @@ extension Check {
 
         guard let group else { return }
 
+        await digestInGroupChecks(report, group: unique, stamp: stamp)
+        await report.step("digest: rename and delete the group") {
+            try await digest.updateGroup(group, name: name + "-renamed", description: "snctl")
+
+            guard try await digest.groups().contains(where: { $0.id == group && $0.name == name + "-renamed" }) else {
+                throw CheckFailure("the name did not change")
+            }
+
+            try await digest.deleteGroup(group)
+
+            guard try await !digest.groups().contains(where: { $0.id == group }) else {
+                throw CheckFailure("still listed")
+            }
+
+            return "marked deleted, no longer listed"
+        }
+    }
+
+    /// One digest in the group whose unique identifier is `unique`: made and
+    /// read back with its fingerprint, given a handwritten comment, given a
+    /// typed comment, and deleted. `stamp` names the run in the content.
+    private func digestInGroupChecks(_ report: Report, group unique: String, stamp: String) async {
+        let text = "snctl check passage \(stamp)"
         var made: SNDigestID?
         await report.step("digest: make a digest in it and read it back") {
             let id = try await digest.create(
@@ -90,66 +112,58 @@ extension Check {
             return "id \(id), content, tags and fingerprint kept"
         }
 
-        if let made {
-            await report.step("digest: a handwritten comment up, onto it, and back") {
-                let strokes = Data("snctl handwriting \(stamp)".utf8)
-                let file = try FileManager.default.temporaryDirectory.appending(path: "snctl-\(UUID().uuidString).mark")
-                try strokes.write(to: file)
+        guard let made else { return }
 
-                defer { try? FileManager.default.removeItem(at: file) }
+        await report.step("digest: a handwritten comment up, onto it, and back") {
+            try await handwritingRoundTrip(onto: made, stamp: stamp)
+        }
+        await report.step("digest: change its comment, read it by id") {
+            try await digest.update(made, with: SNDigestDraft(comment: "changed"))
 
-                let handwriting = try await digest.uploadHandwriting(contentsOf: file)
-                try await digest.update(made, with: SNDigestDraft(handwriting: handwriting))
+            guard let read = try await digest.digests([made]).first else { throw CheckFailure("not found by id") }
 
-                guard let read = try await digest.digests([made]).first,
-                    read.handwritingInnerName == handwriting.innerName
-                else {
-                    throw CheckFailure("the digest does not name it")
-                }
+            guard read.comment == "changed", read.content == text else {
+                throw CheckFailure(
+                    "comment \(String(describing: read.comment)), content \(String(describing: read.content))")
+            }
 
-                guard let back = try await digest.handwriting(of: read) else { throw CheckFailure("no file") }
+            return "comment changed, content kept"
+        }
+        await report.step("digest: delete the digest") {
+            try await digest.delete(made)
 
-                defer { try? FileManager.default.removeItem(at: back) }
+            guard try await digest.digests([made]).isEmpty else { throw CheckFailure("still found by id") }
 
+            return "marked deleted, no longer listed"
+        }
+    }
+
+    /// Uploads a small stroke file as a handwritten comment, attaches it to
+    /// the digest `made`, and downloads it back by what the digest names,
+    /// failing unless the bytes are the ones sent. Both scratch files are
+    /// removed on the way out.
+    private func handwritingRoundTrip(onto made: SNDigestID, stamp: String) async throws -> String {
+        let strokes = Data("snctl handwriting \(stamp)".utf8)
+        let file = FileManager.default.temporaryDirectory.appending(path: "snctl-\(UUID().uuidString).mark")
+        try strokes.write(to: file)
+
+        return try await withScratchFile(file) { file in
+            let handwriting = try await digest.uploadHandwriting(contentsOf: file)
+            try await digest.update(made, with: SNDigestDraft(handwriting: handwriting))
+
+            guard let read = try await digest.digests([made]).first,
+                read.handwritingInnerName == handwriting.innerName
+            else {
+                throw CheckFailure("the digest does not name it")
+            }
+
+            guard let back = try await digest.handwriting(of: read) else { throw CheckFailure("no file") }
+
+            return try await withScratchFile(back) { back in
                 guard try Data(contentsOf: back) == strokes else { throw CheckFailure("the bytes came back different") }
 
                 return "\(handwriting.innerName), identical"
             }
-            await report.step("digest: change its comment, read it by id") {
-                try await digest.update(made, with: SNDigestDraft(comment: "changed"))
-
-                guard let read = try await digest.digests([made]).first else { throw CheckFailure("not found by id") }
-
-                guard read.comment == "changed", read.content == text else {
-                    throw CheckFailure(
-                        "comment \(String(describing: read.comment)), content \(String(describing: read.content))")
-                }
-
-                return "comment changed, content kept"
-            }
-            await report.step("digest: delete the digest") {
-                try await digest.delete(made)
-
-                guard try await digest.digests([made]).isEmpty else { throw CheckFailure("still found by id") }
-
-                return "marked deleted, no longer listed"
-            }
-        }
-
-        await report.step("digest: rename and delete the group") {
-            try await digest.updateGroup(group, name: name + "-renamed", description: "snctl")
-
-            guard try await digest.groups().contains(where: { $0.id == group && $0.name == name + "-renamed" }) else {
-                throw CheckFailure("the name did not change")
-            }
-
-            try await digest.deleteGroup(group)
-
-            guard try await !digest.groups().contains(where: { $0.id == group }) else {
-                throw CheckFailure("still listed")
-            }
-
-            return "marked deleted, no longer listed"
         }
     }
 
@@ -160,77 +174,87 @@ extension Check {
         let stamp = Date().formatted(.iso8601.year().month().day().time(includingFractionalSeconds: false))
         let title = "snctl-check-\(stamp)"
         let before = report.failures
+        await todoWriteChecks(report, title: title)
+        await tagWriteChecks(report, title: title)
+
+        if report.failures > before {
+            print("(look for \(title) among the to-do lists and digest tags: it may have been left behind)")
+        }
+    }
+
+    /// A to-do list named `title` and a task in it: made, the task completed
+    /// and read back, then both deleted, the list after a rename.
+    private func todoWriteChecks(_ report: Report, title: String) async {
         var list: SNTaskList?
         await report.step("to-do: make list \(title)") {
             list = try await todo.createList(title: title)
             return "id \(list?.id ?? "-")"
         }
 
-        if let list {
-            var task: SNTask?
-            await report.step("to-do: make a task") {
-                task = try await todo.create(
-                    SNTask(listID: list.id, title: "check", due: Date().addingTimeInterval(86_400)))
-                return "id \(task?.id ?? "-")"
+        guard let list else { return }
+
+        var task: SNTask?
+        await report.step("to-do: make a task") {
+            task = try await todo.create(
+                SNTask(listID: list.id, title: "check", due: Date().addingTimeInterval(86_400)))
+            return "id \(task?.id ?? "-")"
+        }
+
+        if var task {
+            await report.step("to-do: complete it and read it back") {
+                task.isCompleted = true
+                task.completed = Date()
+                try await todo.update(task)
+
+                guard let read = try await todo.tasks(in: list.id).first(where: { $0.id == task.id }) else {
+                    throw CheckFailure("not listed after the update")
+                }
+
+                guard read.isCompleted, read.title == "check", read.due != nil else {
+                    throw CheckFailure(
+                        "read back as completed \(read.isCompleted), title \(read.title), due \(String(describing: read.due))"
+                    )
+                }
+
+                return "completed, title and due date kept"
             }
-
-            if var task {
-                await report.step("to-do: complete it and read it back") {
-                    task.isCompleted = true
-                    task.completed = Date()
-                    try await todo.update(task)
-
-                    guard let read = try await todo.tasks(in: list.id).first(where: { $0.id == task.id }) else {
-                        throw CheckFailure("not listed after the update")
-                    }
-
-                    guard read.isCompleted, read.title == "check", read.due != nil else {
-                        throw CheckFailure(
-                            "read back as completed \(read.isCompleted), title \(read.title), due \(String(describing: read.due))"
-                        )
-                    }
-
-                    return "completed, title and due date kept"
-                }
-                await report.step("to-do: delete the task") {
-                    try await todo.delete(task.id)
-                    return ""
-                }
-            }
-
-            await report.step("to-do: rename and delete the list") {
-                try await todo.renameList(list.id, to: title + "-renamed")
-
-                guard try await todo.list(list.id).title == title + "-renamed" else {
-                    throw CheckFailure("the title did not change")
-                }
-
-                try await todo.deleteList(list.id)
+            await report.step("to-do: delete the task") {
+                try await todo.delete(task.id)
                 return ""
             }
         }
 
+        await report.step("to-do: rename and delete the list") {
+            try await todo.renameList(list.id, to: title + "-renamed")
+
+            guard try await todo.list(list.id).title == title + "-renamed" else {
+                throw CheckFailure("the title did not change")
+            }
+
+            try await todo.deleteList(list.id)
+            return ""
+        }
+    }
+
+    /// A digest tag named `title`: made, renamed and deleted for good.
+    private func tagWriteChecks(_ report: Report, title: String) async {
         var tag: SNDigestID?
         await report.step("digest: make tag \(title)") {
             tag = try await digest.createTag(named: title)
             return "id \(tag.map(String.init(describing:)) ?? "-")"
         }
 
-        if let tag {
-            await report.step("digest: rename and delete the tag") {
-                try await digest.renameTag(tag, to: title + "-renamed")
+        guard let tag else { return }
 
-                guard try await digest.tags().contains(where: { $0.id == tag && $0.name == title + "-renamed" }) else {
-                    throw CheckFailure("the name did not change")
-                }
+        await report.step("digest: rename and delete the tag") {
+            try await digest.renameTag(tag, to: title + "-renamed")
 
-                try await digest.deleteTag(tag)
-                return ""
+            guard try await digest.tags().contains(where: { $0.id == tag && $0.name == title + "-renamed" }) else {
+                throw CheckFailure("the name did not change")
             }
-        }
 
-        if report.failures > before {
-            print("(look for \(title) among the to-do lists and digest tags: it may have been left behind)")
+            try await digest.deleteTag(tag)
+            return ""
         }
     }
 
