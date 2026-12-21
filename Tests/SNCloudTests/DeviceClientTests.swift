@@ -140,7 +140,8 @@ func uploadsLikeATablet() async throws {
         ),
         .ok(#""innerName":null,"md5":null"#),
         .ok(
-            #""equipmentNo":"WEB","path_display":"INBOX/test_document.pdf","id":"4242","size":15,"name":"test_document.pdf","#
+            #""equipmentNo":"WEB","path_display":"INBOX/test_document.pdf","id":"4242","size":15,"#
+                + #""name":"test_document.pdf","#
                 + #""content_hash":"5b5778d47e5d7cc586801850e65f0d0b""#
         ),
     ])
@@ -290,7 +291,8 @@ func readsTheOfficialListingShape() async throws {
                 + #""lastUpdateTime":946687000000,"_downloadable":true},"#
                 + #"{"tag":"folder","id":"2","name":"Note","path_display":"/NOTE","content_hash":"","size":0,"#
                 + #""lastUpdateTime":946687000000,"_downloadable":true},"#
-                + #"{"tag":"file","id":"3","name":"Sample.note","path_display":"/NOTE/Note","content_hash":"e5bd398036d165221d8bf399657498cc","#
+                + #"{"tag":"file","id":"3","name":"Sample.note","path_display":"/NOTE/Note","#
+                + #""content_hash":"e5bd398036d165221d8bf399657498cc","#
                 + #""size":8192,"lastUpdateTime":946688000000,"_downloadable":true}]"#
         )
     ])
@@ -345,7 +347,8 @@ func uploadsASmallFileInOnePut() async throws {
         applyReply(apiServer: "1"),
         .init(body: ""),
         .ok(
-            #""id":"9","name":"a.zip","path_display":"EXPORT/a.zip","size":15,"content_hash":"5b5778d47e5d7cc586801850e65f0d0b""#
+            #""id":"9","name":"a.zip","path_display":"EXPORT/a.zip","size":15,"#
+                + #""content_hash":"5b5778d47e5d7cc586801850e65f0d0b""#
         ),
     ])
     let (client, _) = deviceClient(transport)
@@ -453,7 +456,8 @@ func refusesAFailedCompletion() async throws {
         applyReply(apiServer: "1"),
         signature("init"),
         .init(
-            body: "<InitiateMultipartUploadResult><UploadId>u</UploadId></InitiateMultipartUploadResult>", headers: xml),
+            body: "<InitiateMultipartUploadResult><UploadId>u</UploadId>" + "</InitiateMultipartUploadResult>",
+            headers: xml),
         signature("p1"), part, signature("p2"), part, signature("done"),
         .init(body: "<Error><Code>InternalError</Code><Message>try again</Message></Error>", headers: xml),
     ])

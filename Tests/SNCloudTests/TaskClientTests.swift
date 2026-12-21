@@ -184,12 +184,14 @@ func readsAndMakesLists() async throws {
     let transport = ScriptedTransport([
         .ok(#""pageToken":"2","scheduleTaskGroup":[\#(inboxList)]"#),
         .ok(
-            #""pageToken":null,"scheduleTaskGroup":[{"taskListId":"work","title":"Work","lastModified":946685000000,"isDeleted":"N"}]"#
+            #""pageToken":null,"scheduleTaskGroup":[{"taskListId":"work","title":"Work","#
+                + #""lastModified":946685000000,"isDeleted":"N"}]"#
         ),
         .ok(#""taskListId":"work0""#),
         .ok(),
         .ok(
-            #""taskListId":"work0","title":"Office","lastModified":1780000000000,"isDeleted":"N","createTime":1780000000000"#
+            #""taskListId":"work0","title":"Office","lastModified":1780000000000,"isDeleted":"N","#
+                + #""createTime":1780000000000"#
         ),
     ])
     let client = taskClient(transport)

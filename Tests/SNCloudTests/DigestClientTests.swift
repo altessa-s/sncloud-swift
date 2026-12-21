@@ -40,7 +40,8 @@ func listsDigests() async throws {
     let transport = ScriptedTransport([
         .ok(#""totalRecords":3,"totalPages":2,"currentPage":1,"pageSize":100,"summaryDOList":[\#(digestRow)]"#),
         .ok(
-            #""totalRecords":3,"totalPages":2,"currentPage":2,"pageSize":100,"summaryDOList":[{"id":2,"md5Hash":"x","isDeleted":"Y"}]"#
+            #""totalRecords":3,"totalPages":2,"currentPage":2,"pageSize":100,"#
+                + #""summaryDOList":[{"id":2,"md5Hash":"x","isDeleted":"Y"}]"#
         ),
     ])
     let digests = try await digestClient(transport).digests(in: "g-1")
@@ -198,7 +199,8 @@ func readsFingerprints() async throws {
 func readsAndMakesTags() async throws {
     let transport = ScriptedTransport([
         .ok(
-            #""summaryTagDOList":[{"id":3,"name":"quotes","userId":7,"uniqueIdentifier":null,"createdAt":"2000-01-01T00:00:00.000+0000"}]"#
+            #""summaryTagDOList":[{"id":3,"name":"quotes","userId":7,"uniqueIdentifier":null,"#
+                + #""createdAt":"2000-01-01T00:00:00.000+0000"}]"#
         ),
         .refused("E0335", "The tag name already exists."),
         .refused("E0336", "The tag does not exist."),
@@ -333,6 +335,7 @@ func refingerprintsAChangedDigest() async throws {
 
 /// A book digest with a source path, comment and handwritten comment gets the independently calculated MD5.
 @Test(
+    // swiftlint:disable:next line_length
     "A digest from a book, with both comments: the source path, the typed comment and the handwritten one's file are summed too"
 )
 func fingerprintsABookDigest() {
@@ -418,6 +421,7 @@ func refusesOverlappingDigestWrites() async throws {
 /// uploadHandwriting applies, PUTs the file to S3 without the account token, and returns the name, inner name and
 /// MD5.
 @Test(
+    // swiftlint:disable:next line_length
     "A handwritten comment goes up as the service's apply says — one signed S3 PUT — and comes back named by the service"
 )
 func uploadsAHandwrittenComment() async throws {

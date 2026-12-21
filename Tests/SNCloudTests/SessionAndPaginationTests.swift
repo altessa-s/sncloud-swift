@@ -304,7 +304,8 @@ private final class SwitchingTransport: SNTransporting {
         }
 
         let body =
-            #"{"success":true,"summaryDOList":[{"id":42}],"userFileVOList":[{"id":42,"fileName":"sample","isFolder":"Y"}]}"#
+            #"{"success":true,"summaryDOList":[{"id":42}],"#
+            + #""userFileVOList":[{"id":42,"fileName":"sample","isFolder":"Y"}]}"#
         return (Data(body.utf8), response)
     }
 }

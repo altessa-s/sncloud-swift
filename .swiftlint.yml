@@ -21,13 +21,9 @@ disabled_rules:
   # The test suites grow by cases rather than by concerns, because that is how
   # a reverse-engineered protocol is learned.
   - file_length
-  - function_body_length
   # A response body turned into text for a log line or an error's detail: bytes
   # that are not valid UTF-8 still have to produce something a person can read.
   - optional_data_string_conversion
-  # `SNError.==` is a `switch` with one branch per case, spelled out because the
-  # synthesised witness is absent from a binary framework's symbol table.
-  - cyclomatic_complexity
 
 opt_in_rules:
   - array_init
@@ -54,11 +50,16 @@ opt_in_rules:
   - unowned_variable_capture
   - yoda_condition
 
+# The column `.swift-format` wraps at.
 line_length:
-  warning: 150
+  warning: 120
   ignores_urls: true
   ignores_comments: true
   ignores_interpolated_strings: true
+  # Multi-line string literals in the tests are JSON fixtures copied from
+  # the wire, kept as the service wrote them; rewrapping them would change
+  # the bytes the parser is tested on.
+  ignores_multiline_strings: true
 
 # `id`, `to`, `n`, `a`, `b` are locals in tests and wire field names.
 identifier_name:
@@ -71,3 +72,14 @@ large_tuple:
 type_body_length:
   warning: 300
   error: 400
+
+# Shared with the sibling packages. `SNError.==`, a `switch` with one branch per
+# case, is under them; the command-line dispatch in snctl is not, and says why
+# where it is declared.
+function_body_length:
+  warning: 100
+  error: 200
+
+cyclomatic_complexity:
+  warning: 20
+  error: 40
