@@ -27,8 +27,11 @@ public enum SNRequest {
     /// The headers the official app sets on every call to its host, and the
     /// values it sets them to. See `SNDeviceIdentity` for the device's two.
     static let versionHeader = "version"
+    /// Value of the `version` header, the protocol version the app speaks.
     static let protocolVersion = "202407"
+    /// Name of the header that carries the device's `equipmentNo`.
     static let equipmentHeader = "equipmentNo"
+    /// Name of the header that carries the sync `channel` value.
     static let channelHeader = "channel"
 
     /// The language the official app names in its login and its code request.
@@ -64,5 +67,6 @@ public enum SNRequest {
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
         + "(KHTML, like Gecko) Chrome/\(chromeVersion).0.0.0 Safari/537.36"
 
+    /// The Chrome major version named in `userAgent`.
     static let chromeVersion = 142
 }

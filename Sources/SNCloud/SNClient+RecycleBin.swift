@@ -9,13 +9,16 @@ import RedactLog
 public struct SNRecycledEntry: Sendable, Equatable, Identifiable {
     /// The identifier it had in the tree, and will have again when restored.
     public let id: SNFileID
+    /// The entry's name as it was when deleted; empty if the service sent none.
     public let name: String
+    /// Whether the entry is a folder.
     public let isFolder: Bool
     /// Bytes; `nil` for a folder and where the service did not say.
     public let size: Int64?
     /// When it was put in the bin.
     public let deleted: Date?
 
+    /// Creates an entry, as the listing does when it decodes one.
     public init(id: SNFileID, name: String, isFolder: Bool, size: Int64? = nil, deleted: Date? = nil) {
         self.id = id
         self.name = name
@@ -25,9 +28,12 @@ public struct SNRecycledEntry: Sendable, Equatable, Identifiable {
     }
 }
 
+/// Decodes a bin entry from the service's JSON; the size of a folder is dropped.
 extension SNRecycledEntry: Decodable {
+    /// The service's JSON keys; `updateTime` is when the entry was deleted.
     private enum Keys: String, CodingKey { case fileId, fileName, isFolder, size, updateTime }
 
+    /// Reads the entry from the service's JSON, tolerating numbers and flags sent as text.
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: Keys.self)
         id = try container.decode(SNFileID.self, forKey: .fileId)
@@ -67,6 +73,7 @@ extension SNClient {
     /// `syncLocked`.
     public func restore(_ ids: [SNFileID]) async throws {
         guard !ids.isEmpty else { return }
+
         try await authorized(SNPath.recycleRestore, body: RecycleRequest(ids), changes: true)
     }
 
@@ -74,6 +81,7 @@ extension SNClient {
     /// bin is `notFound` (`E0311`), and then none of them is deleted.
     public func deleteForever(_ ids: [SNFileID]) async throws {
         guard !ids.isEmpty else { return }
+
         try await authorized(SNPath.recycleDelete, body: RecycleRequest(ids), changes: true)
         Log.supernote.info("deleted \(ids.count, .public) entries from the recycle bin")
     }
@@ -87,23 +95,33 @@ extension SNClient {
 
 // MARK: - Wire shapes
 
+/// The body of a bin listing: sort field and direction, and one page.
 private struct RecycleListRequest: Encodable {
+    /// The sort field's service name.
     let order: String
+    /// `"asc"` or `"desc"`.
     let sequence: String
+    /// The page to fetch, counted from 1.
     let pageNo: Int
+    /// How many entries one page holds.
     let pageSize: Int
 }
 
+/// One page of the bin listing.
 private struct RecycleAnswer: Decodable {
+    /// How many entries the bin holds in all, used to know when the last page has been read.
     let total: WireInt64?
+    /// The entries on this page.
     let recycleFileVOList: [SNRecycledEntry]?
 }
 
 /// Each identifier once: the service counts the entries it found against the
 /// list it was sent, and a repeated one reads as an entry gone from the bin.
 private struct RecycleRequest: Encodable {
+    /// The identifiers to restore or delete, each once.
     let idList: [SNFileID]
 
+    /// Builds the request from `ids`, dropping repeated identifiers.
     init(_ ids: [SNFileID]) {
         idList = ids.uniqued(by: \.self)
     }

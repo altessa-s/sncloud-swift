@@ -3,15 +3,19 @@
 // found in the LICENSE file.
 
 import Foundation
-@testable import SNCloud
 import Testing
 
+@testable import SNCloud
+
+/// A directory-listing row as the service returns it, with the id as a string and the folder flag as Y or N.
 private func entryJSON(_ id: Int, _ name: String, folder: Bool = false) -> String {
     #"{"id":"\#(id)","directoryId":"0","fileName":"\#(name)","isFolder":"\#(folder ? "Y" : "N")","size":10,"md5":"aa"}"#
 }
 
 // MARK: - Listing
 
+/// Two scripted pages of 100 and 1 rows give 101 entries, and the requests ask for pages 1 and 2 with the given
+/// order and token.
 @Test("A listing is read page by page until the total is reached")
 func listsEveryPage() async throws {
     let first = (1...100).map { entryJSON($0, "f\($0)") }.joined(separator: ",")
@@ -33,6 +37,7 @@ func listsEveryPage() async throws {
     #expect(transport.calls.first?.value(forHTTPHeaderField: "x-access-token") == liveToken)
 }
 
+/// A listing with a zero total returns no entries after a single request.
 @Test("An empty folder is one request")
 func listsAnEmptyFolder() async throws {
     let transport = ScriptedTransport([.ok(#""total":0,"pages":0,"userFileVOList":[]"#)])
@@ -41,6 +46,8 @@ func listsAnEmptyFolder() async throws {
     #expect(transport.calls.count == 1)
 }
 
+/// A refusal code answers sessionExpired and clears the stored token, so the next call fails with notLoggedIn
+/// without a request.
 @Test("A refused token is dropped, and the next call does not send it")
 func dropsARefusedToken() async throws {
     let transport = ScriptedTransport([.refused("E0712", "not logged in")])
@@ -53,6 +60,7 @@ func dropsARefusedToken() async throws {
     #expect(transport.calls.count == 1, "a call went out with no token to send")
 }
 
+/// A 403 triggers one new XSRF handshake and a retry that succeeds; a second 403 is surfaced as an HTTP error.
 @Test("A 403 is met with a fresh XSRF token, once")
 func refreshesAStaleXSRFToken() async throws {
     let transport = ScriptedTransport(
@@ -68,10 +76,13 @@ func refreshesAStaleXSRFToken() async throws {
     // A second 403 is about something else, and is reported.
     let refusing = ScriptedTransport([.init(status: 403), .init(status: 403)])
     let (other, _, _) = loggedInClient(refusing)
-    await #expect(throws: SNError.http(status: 403, path: "/api/file/capacity/query")) { _ = try await other.capacity() }
+    await #expect(throws: SNError.http(status: 403, path: "/api/file/capacity/query")) {
+        _ = try await other.capacity()
+    }
     #expect(refusing.calls.count == 2)
 }
 
+/// A 503 on a read is retried once and succeeds, while a 503 on a copy is surfaced after a single request.
 @Test("A read that met a 5xx is asked again; a change is not")
 func retriesReadsButNotChanges() async throws {
     let reading = ScriptedTransport([.init(status: 503), .ok(#""usedCapacity":1,"totalCapacity":2"#)])
@@ -88,6 +99,7 @@ func retriesReadsButNotChanges() async throws {
     #expect(changing.calls.count == 1)
 }
 
+/// A 429 with Retry-After on a rename sleeps for that many seconds, then resends the same body.
 @Test("A 429 is waited out even on a change: it says nothing was done")
 func retriesARateLimitedChange() async throws {
     let transport = ScriptedTransport([.init(status: 429, headers: ["Retry-After": "2"]), .ok()])
@@ -99,11 +111,14 @@ func retriesARateLimitedChange() async throws {
     #expect(transport.calls.last?.jsonBody["id"] as? String == "9")
 }
 
+/// After the add request, createFolder lists the parent and returns the entry whose name matches, not the first one.
 @Test("A new folder is found again by name, since the service does not name it")
 func findsANewFolder() async throws {
     let transport = ScriptedTransport([
         .ok(),
-        .ok(#""total":2,"userFileVOList":[\#(entryJSON(5, "Inbox", folder: true)),\#(entryJSON(6, "Projects", folder: true))]"#),
+        .ok(
+            #""total":2,"userFileVOList":[\#(entryJSON(5, "Inbox", folder: true)),\#(entryJSON(6, "Projects", folder: true))]"#
+        ),
     ])
     let (client, _, _) = loggedInClient(transport)
     let folder = try await client.createFolder(named: "Projects")
@@ -111,6 +126,7 @@ func findsANewFolder() async throws {
     #expect(transport.calls.first?.url?.path == "/api/file/folder/add")
 }
 
+/// move sends the source folder, the destination and the string ids of every entry in one request.
 @Test("Moving names the source, the destination and every entry")
 func movesEntries() async throws {
     let transport = ScriptedTransport([.ok()])
@@ -122,6 +138,7 @@ func movesEntries() async throws {
     #expect(body["goDirectoryId"] as? String == "3")
 }
 
+/// delete with an empty id list sends no request.
 @Test("Nothing to move is no request at all")
 func skipsAnEmptyChange() async throws {
     let transport = ScriptedTransport([])
@@ -130,6 +147,7 @@ func skipsAnEmptyChange() async throws {
     #expect(transport.requests.isEmpty)
 }
 
+/// location(of:) splits the slash-separated path and idPath into names and file ids.
 @Test("A location is split into names and identifiers")
 func readsALocation() async throws {
     let transport = ScriptedTransport([.ok(#""path":"Note/Meetings/","idPath":"12/34/""#)])
@@ -141,6 +159,8 @@ func readsALocation() async throws {
 
 // MARK: - Downloading
 
+/// download fetches the signed URL without token or cookie headers, writes the body to a file and checks it against
+/// the MD5.
 @Test("A download comes from the signed URL with no token on it, and is checked")
 func downloadsAndVerifies() async throws {
     let transport = ScriptedTransport([
@@ -150,6 +170,7 @@ func downloadsAndVerifies() async throws {
     let (client, _, _) = loggedInClient(transport)
 
     let file = try await client.download(SNFileID(rawValue: 42))
+
     defer { try? FileManager.default.removeItem(at: file) }
 
     #expect(try Data(contentsOf: file) == Data("hello supernote".utf8))
@@ -160,6 +181,7 @@ func downloadsAndVerifies() async throws {
     #expect(transport.calls.first?.jsonBody["id"] as? String == "42")
 }
 
+/// A body whose MD5 differs from the declared one fails with checksumMismatch carrying the expected hash.
 @Test("Bytes that disagree with the declared MD5 never reach the caller")
 func refusesAMismatchedDownload() async throws {
     // What an expired signature has been seen to answer: 200, and XML.
@@ -172,10 +194,12 @@ func refusesAMismatchedDownload() async throws {
         _ = try await client.download(SNFileID(rawValue: 42))
     } throws: { error in
         guard case SNError.checksumMismatch(let expected, _) = error else { return false }
+
         return expected == "5b5778d47e5d7cc586801850e65f0d0b"
     }
 }
 
+/// A 401 from the storage host surfaces as an HTTP error and leaves the session logged in.
 @Test("A refusal from storage is not taken for an ended session")
 func keepsTheSessionWhenStorageRefuses() async throws {
     let transport = ScriptedTransport([
@@ -183,16 +207,22 @@ func keepsTheSessionWhenStorageRefuses() async throws {
         .init(status: 401),
     ])
     let (client, session, _) = loggedInClient(transport)
-    await #expect(throws: SNError.http(status: 401, path: "/obj")) { _ = try await client.download(SNFileID(rawValue: 1)) }
+    await #expect(throws: SNError.http(status: 401, path: "/obj")) {
+        _ = try await client.download(SNFileID(rawValue: 1))
+    }
     #expect(try await session.isLoggedIn)
 }
 
 // MARK: - Uploading
 
+/// On the official cloud, upload applies, PUTs the bytes with the S3 authorization and date headers and no token,
+/// then finishes with the inner name, size and MD5.
 @Test("On the official cloud the bytes go up as one signed PUT")
 func uploadsToS3() async throws {
     let transport = ScriptedTransport([
-        .ok(#""url":"https://bucket.s3.amazonaws.com/user/abc123.pdf","s3Authorization":"AWS4-HMAC-SHA256 sig","xamzDate":"20261003T000000Z""#),
+        .ok(
+            #""url":"https://bucket.s3.amazonaws.com/user/abc123.pdf","s3Authorization":"AWS4-HMAC-SHA256 sig","xamzDate":"20261003T000000Z""#
+        ),
         .init(body: ""),
         .ok(),
     ])
@@ -222,6 +252,8 @@ func uploadsToS3() async throws {
     #expect(finish["md5"] as? String == "5b5778d47e5d7cc586801850e65f0d0b")
 }
 
+/// On a private cloud, upload posts a multipart form to the configured port, keeps the signature and token, and
+/// finishes with the stored name.
 @Test("On a private cloud the bytes go up as a form")
 func uploadsAForm() async throws {
     let transport = ScriptedTransport([
@@ -248,6 +280,7 @@ func uploadsAForm() async throws {
     #expect(transport.calls[2].jsonBody["innerName"] as? String == "stored.note")
 }
 
+/// A form reply whose MD5 differs from the data's fails with checksumMismatch and no finish request is sent.
 @Test("A form whose echoed MD5 disagrees is refused before the upload is finished")
 func refusesAMismatchedForm() async throws {
     let transport = ScriptedTransport([
@@ -261,12 +294,16 @@ func refusesAMismatchedForm() async throws {
     #expect(transport.calls.count == 2, "a finish went out for bytes the server disagreed about")
 }
 
+/// A file just over one chunk is sent as two part requests numbered 1 and 2 of 2 that keep the signature, followed
+/// by the finish request.
 @Test("A large file goes to a private cloud in eight-mebibyte parts")
 func uploadsInParts() async throws {
     let size = Int(Transfers.chunkSize) + 10
     let data = Data(repeating: 7, count: size)
     let transport = ScriptedTransport([
-        .ok(#""fullUploadUrl":"http://nas.local/api/oss/upload?s=1","partUploadUrl":"http://nas.local/api/oss/upload/part?s=1","innerName":"big.bin""#),
+        .ok(
+            #""fullUploadUrl":"http://nas.local/api/oss/upload?s=1","partUploadUrl":"http://nas.local/api/oss/upload/part?s=1","innerName":"big.bin""#
+        ),
         .ok(#""chunkMd5":null"#),
         .ok(#""chunkMd5":null"#),
         .ok(),
@@ -277,13 +314,17 @@ func uploadsInParts() async throws {
 
     let parts = transport.calls.filter { $0.url?.path == "/api/oss/upload/part" }
     #expect(parts.count == 2)
-    let query = parts.map { URLComponents(url: $0.url ?? URL(fileURLWithPath: "/"), resolvingAgainstBaseURL: false)?.queryItems ?? [] }
+    let query = parts.map {
+        URLComponents(url: $0.url ?? URL(fileURLWithPath: "/"), resolvingAgainstBaseURL: false)?.queryItems ?? []
+    }
     #expect(query.map { $0.first { $0.name == "partNumber" }?.value } == ["1", "2"])
     #expect(query.allSatisfy { $0.first { $0.name == "totalChunks" }?.value == "2" })
     #expect(query.allSatisfy { $0.contains { $0.name == "s" } }, "the signature was dropped from the part URL")
     #expect(transport.calls.last?.jsonBody["innerName"] as? String == "big.bin")
 }
 
+/// A cookie expired with an empty or "removed" value discards the stored XSRF token, so the next request does a new
+/// handshake.
 @Test("Deleting the XSRF cookie forces a new handshake", arguments: ["", "removed"])
 func deletedXSRFCookie(_ value: String) async throws {
     let url = URL.constant("https://viewer.supernote.com/api/file")

@@ -79,37 +79,40 @@ public enum SNError: Error, Sendable, Equatable {
     case oversizedResponse(bytes: Int, limit: Int)
 }
 
-// Equality spelled out rather than synthesised.
-//
-// `@frozen` lets a consumer compare two values directly, through the witness the
-// compiler derives — and that witness is internal, so it is absent from this
-// module's symbol table when SNCloud is linked as a binary framework. A concrete
-// comparison resolves in a release build, where it is inlined, and fails to link
-// in a debug one. Declaring `==` here puts it behind an exported symbol.
+/// Equality spelled out rather than synthesised.
+///
+/// `@frozen` lets a consumer compare two values directly, through the witness the
+/// compiler derives — and that witness is internal, so it is absent from this
+/// module's symbol table when SNCloud is linked as a binary framework. A concrete
+/// comparison resolves in a release build, where it is inlined, and fails to link
+/// in a debug one. Declaring `==` here puts it behind an exported symbol.
 extension SNError {
+    /// Two errors are equal when they are the same case with equal payloads.
     public static func == (lhs: SNError, rhs: SNError) -> Bool {
         switch (lhs, rhs) {
         case (.notLoggedIn, .notLoggedIn),
-             (.sessionExpired, .sessionExpired),
-             (.invalidCredentials, .invalidCredentials),
-             (.verificationRequired, .verificationRequired),
-             (.invalidVerificationCode, .invalidVerificationCode),
-             (.noVerificationPending, .noVerificationPending),
-             (.alreadyExists, .alreadyExists),
-             (.syncLocked, .syncLocked):
+            (.sessionExpired, .sessionExpired),
+            (.invalidCredentials, .invalidCredentials),
+            (.verificationRequired, .verificationRequired),
+            (.invalidVerificationCode, .invalidVerificationCode),
+            (.noVerificationPending, .noVerificationPending),
+            (.alreadyExists, .alreadyExists),
+            (.syncLocked, .syncLocked):
             true
-        case let (.accountLocked(left), .accountLocked(right)): left == right
-        case let (.notFound(left), .notFound(right)): left == right
-        case let (.rejected(leftCode, leftMessage), .rejected(rightCode, rightMessage)):
+        case (.accountLocked(let left), .accountLocked(let right)): left == right
+        case (.notFound(let left), .notFound(let right)): left == right
+        case (.rejected(let leftCode, let leftMessage), .rejected(let rightCode, let rightMessage)):
             leftCode == rightCode && leftMessage == rightMessage
-        case let (.malformedResponse(left), .malformedResponse(right)): left == right
-        case let (.checksumMismatch(leftExpected, leftActual), .checksumMismatch(rightExpected, rightActual)):
+        case (.malformedResponse(let left), .malformedResponse(let right)): left == right
+        case (
+            .checksumMismatch(let leftExpected, let leftActual), .checksumMismatch(let rightExpected, let rightActual)
+        ):
             leftExpected == rightExpected && leftActual == rightActual
-        case let (.rateLimited(left), .rateLimited(right)): left == right
-        case let (.http(leftStatus, leftPath), .http(rightStatus, rightPath)):
+        case (.rateLimited(let left), .rateLimited(let right)): left == right
+        case (.http(let leftStatus, let leftPath), .http(let rightStatus, let rightPath)):
             leftStatus == rightStatus && leftPath == rightPath
-        case let (.transport(left), .transport(right)): left == right
-        case let (.oversizedResponse(leftBytes, leftLimit), .oversizedResponse(rightBytes, rightLimit)):
+        case (.transport(let left), .transport(let right)): left == right
+        case (.oversizedResponse(let leftBytes, let leftLimit), .oversizedResponse(let rightBytes, let rightLimit)):
             leftBytes == rightBytes && leftLimit == rightLimit
         default: false
         }
@@ -124,9 +127,10 @@ func transportFailure(_ error: URLError) -> any Error {
     error.code == .cancelled ? error : SNError.transport(code: error.errorCode)
 }
 
-public extension SNError {
+/// Mapping of HTTP statuses and service answers to errors.
+extension SNError {
     /// What an unsuccessful HTTP status means, or `nil` for a success.
-    static func fromHTTP(_ response: HTTPURLResponse) -> SNError? {
+    public static func fromHTTP(_ response: HTTPURLResponse) -> SNError? {
         switch response.statusCode {
         case 200..<300:
             nil
@@ -149,9 +153,10 @@ public extension SNError {
     /// re-implementations agree on; anything else is carried as `rejected`
     /// with the service's own sentence, because a code nobody has catalogued is
     /// still worth reading in a log.
-    static func fromEnvelope(code: String?, message: String?) -> SNError {
+    public static func fromEnvelope(code: String?, message: String?) -> SNError {
         let code = code?.trimmingCharacters(in: .whitespaces) ?? ""
         let message = message ?? ""
+
         switch code {
         case "E0712", "E0085": return .sessionExpired
         case "E0019", "E0708", "E0711": return .invalidCredentials
@@ -168,8 +173,9 @@ public extension SNError {
 
     /// Whether this says the access token is no good, so that the session
     /// should drop it.
-    var meansSessionIsGone: Bool {
+    public var meansSessionIsGone: Bool {
         if case .sessionExpired = self { return true }
+
         return false
     }
 }

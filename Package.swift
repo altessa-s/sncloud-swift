@@ -15,6 +15,7 @@
 // knows of no application, no file system and no window.
 import PackageDescription
 
+/// The package manifest: the `SNCloud` library, the `snctl` tool and their tests.
 let package = Package(
     name: "SNCloud",
     platforms: [.macOS(.v15), .iOS(.v18)],
@@ -31,7 +32,7 @@ let package = Package(
     // `Scripts/RedactLog.pin` names it, and `Scripts/fetch-redactlog.sh` checks
     // the two pins agree.
     dependencies: [
-        .package(url: "https://github.com/altessa-s/redactlog-swift.git", exact: "0.10.2"),
+        .package(url: "https://github.com/altessa-s/redactlog-swift.git", exact: "0.10.3")
     ],
     targets: [
         .target(

@@ -16,8 +16,11 @@ import Foundation
 /// listed; deleting a group leaves its digests where they were. A tag is
 /// removed outright.
 public actor SNDigestClient {
+    /// The login the calls are made under; it also supplies the device identity.
     let session: SNSession
+    /// The transport every call goes through.
     let channel: SNChannel
+    /// The clock that stamps creation and change times, replaceable so tests are deterministic.
     private let now: @Sendable () -> Date
 
     /// How many entries one page asks for.
@@ -25,6 +28,7 @@ public actor SNDigestClient {
     /// A ceiling on pages, against a server whose page count never runs out.
     static let pageLimit = 10_000
 
+    /// A client over `session`; `now` supplies the timestamps written into groups and digests.
     public init(session: SNSession, now: @escaping @Sendable () -> Date = Date.init) {
         self.session = session
         self.channel = session.channel
@@ -72,13 +76,20 @@ public actor SNDigestClient {
     /// The new fingerprint is made of the group's `uniqueIdentifier`, which the
     /// update does not carry, so the group is looked up first unless `md5Hash`
     /// is given; one that is not listed is `notFound`.
-    public func updateGroup(_ id: SNDigestID, name: String, description: String? = nil, md5Hash: String? = nil) async throws {
+    public func updateGroup(_ id: SNDigestID, name: String, description: String? = nil, md5Hash: String? = nil)
+        async throws
+    {
         let generation = await session.loginGeneration()
         var fingerprint = md5Hash
+
         if fingerprint == nil {
-            guard let current = try await groups(generation: generation).first(where: { $0.id == id }) else { throw SNError.notFound(code: "E0339") }
+            guard let current = try await groups(generation: generation).first(where: { $0.id == id }) else {
+                throw SNError.notFound(code: "E0339")
+            }
+
             fingerprint = DigestFingerprint.group(uniqueIdentifier: current.uniqueIdentifier, name: name)
         }
+
         try await call(
             SNPath.digestGroupUpdate,
             method: "PUT",
@@ -105,7 +116,8 @@ public actor SNDigestClient {
     /// with `nil`, every digest of the account.
     public func digests(in group: String? = nil) async throws -> [SNDigest] {
         try await pages(
-            SNPath.digests, query: { Query(page: $0, size: Self.pageSize, parentUniqueIdentifier: group) }, as: Marked<SNDigest>.self
+            SNPath.digests, query: { Query(page: $0, size: Self.pageSize, parentUniqueIdentifier: group) },
+            as: Marked<SNDigest>.self
         )
         .liveValues()
     }
@@ -114,6 +126,7 @@ public actor SNDigestClient {
     /// left out.
     public func digests(_ ids: [SNDigestID]) async throws -> [SNDigest] {
         guard !ids.isEmpty else { return [] }
+
         return try await digests(ids, generation: session.loginGeneration())
     }
 
@@ -151,16 +164,20 @@ public actor SNDigestClient {
         draft.sourcePath = draft.sourcePath ?? ""
         draft.groupIdentifier = draft.groupIdentifier ?? ""
         draft.comment = draft.comment ?? ""
-        draft.metadata = try DigestFingerprint.metadata(draft.metadata, uniqueIdentifier: uniqueIdentifier, author: draft.author)
-        let fingerprint = draft.md5Hash ?? DigestFingerprint.digest(.init(
-            content: draft.content,
-            group: draft.groupIdentifier,
-            sourceType: draft.sourceType,
-            sourcePath: draft.sourcePath,
-            metadata: draft.metadata,
-            comment: draft.comment,
-            handwritingName: draft.handwriting?.name
-        ))
+        draft.metadata = try DigestFingerprint.metadata(
+            draft.metadata, uniqueIdentifier: uniqueIdentifier, author: draft.author)
+        let fingerprint =
+            draft.md5Hash
+            ?? DigestFingerprint.digest(
+                .init(
+                    content: draft.content,
+                    group: draft.groupIdentifier,
+                    sourceType: draft.sourceType,
+                    sourcePath: draft.sourcePath,
+                    metadata: draft.metadata,
+                    comment: draft.comment,
+                    handwritingName: draft.handwriting?.name
+                ))
         let stamp = try now().milliseconds
         return try await call(
             SNPath.digestAdd,
@@ -225,20 +242,28 @@ public actor SNDigestClient {
             as: UploadSlot.self
         )
         let signer = channel.s3Signer(session: session, fileServer: slot.fileServer, generation: login)
-        let server = FormServer(host: channel.endpoints.appHost, token: try await session.accessToken(forGeneration: login))
-        let stored = try await Transfers(channel: channel).send(original, to: slot, signer: signer, server: server, onProgress: { _, _ in })
+        let server = FormServer(
+            host: channel.endpoints.appHost, token: try await session.accessToken(forGeneration: login))
+        let stored = try await Transfers(channel: channel).send(
+            original, to: slot, signer: signer, server: server, onProgress: { _, _ in })
         return SNDigestHandwriting(name: name, innerName: slot.innerName ?? stored, md5: original.md5)
     }
 
     /// The handwritten comment's file of `digest`, into a temporary file the
     /// caller then owns, checked against its MD5 — or `nil` for a digest that
     /// has none.
-    public func handwriting(of digest: SNDigest, onProgress: @escaping TransferProgress = { _, _ in }) async throws -> URL? {
+    public func handwriting(of digest: SNDigest, onProgress: @escaping TransferProgress = { _, _ in }) async throws
+        -> URL?
+    {
         guard digest.handwritingInnerName != nil else { return nil }
-        let link = try await call(SNPath.digestHandwriting, body: ByID(id: digest.id), changes: false, as: HandwritingLink.self)
+
+        let link = try await call(
+            SNPath.digestHandwriting, body: ByID(id: digest.id), changes: false, as: HandwritingLink.self)
+
         guard let url = link.url.flatMap(URL.init(string:)) else {
             throw SNError.malformedResponse("download/summary named no link")
         }
+
         return try await Transfers(channel: channel).fetch(
             url.servedFrom(channel.endpoints.appHost),
             limit: Transfers.downloadLimit,
@@ -251,7 +276,8 @@ public actor SNDigestClient {
 
     /// Every tag of the account.
     public func tags() async throws -> [SNDigestTag] {
-        try await call(SNPath.digestTags, method: "GET", body: NoBody(), changes: false, as: TagList.self).summaryTagDOList ?? []
+        try await call(SNPath.digestTags, method: "GET", body: NoBody(), changes: false, as: TagList.self)
+            .summaryTagDOList ?? []
     }
 
     /// Make a tag. A name already taken is `alreadyExists`.
@@ -279,45 +305,62 @@ public actor SNDigestClient {
 
 // MARK: - Inside
 
+/// Calls shared by the public methods, which let a caller pin one login across several of them.
 extension SNDigestClient {
+    /// Every group, read under an already taken login generation.
     private func groups(generation: Int) async throws -> [SNDigestGroup] {
         try await pages(
-            SNPath.digestGroups, generation: generation, query: { Query(page: $0, size: Self.pageSize) }, as: Marked<SNDigestGroup>.self
+            SNPath.digestGroups, generation: generation, query: { Query(page: $0, size: Self.pageSize) },
+            as: Marked<SNDigestGroup>.self
         ).liveValues()
     }
 
+    /// The digests with these identifiers, read under an already taken login generation.
     private func digests(_ ids: [SNDigestID], generation: Int) async throws -> [SNDigest] {
-        try await call(SNPath.digestsByID, body: ByIDs(ids: ids), changes: false, generation: generation, as: DigestList.self)
-            .summaryDOList ?? []
+        try await call(
+            SNPath.digestsByID, body: ByIDs(ids: ids), changes: false, generation: generation, as: DigestList.self
+        )
+        .summaryDOList ?? []
     }
 
+    /// Applies `draft` to the digest `id`, computing the fingerprint and the metadata the draft leaves out.
     private func write(_ id: SNDigestID, with draft: SNDigestDraft, generation: Int) async throws {
         var draft = draft
         var fingerprint = draft.md5Hash
-        let hashed = draft.content != nil || draft.groupIdentifier != nil || draft.sourceType != nil
+        let hashed =
+            draft.content != nil || draft.groupIdentifier != nil || draft.sourceType != nil
             || draft.sourcePath != nil || draft.metadata != nil || draft.comment != nil || draft.author != nil
             || draft.handwriting != nil
+
         if hashed, fingerprint == nil || draft.author != nil {
-            guard let current = try await digests([id], generation: generation).first else { throw SNError.notFound(code: "E0340") }
-            if let author = draft.author {
-                draft.metadata = try DigestFingerprint.metadata(draft.metadata ?? current.metadata, uniqueIdentifier: nil, author: author)
+            guard let current = try await digests([id], generation: generation).first else {
+                throw SNError.notFound(code: "E0340")
             }
+
+            if let author = draft.author {
+                draft.metadata = try DigestFingerprint.metadata(
+                    draft.metadata ?? current.metadata, uniqueIdentifier: nil, author: author)
+            }
+
             if fingerprint == nil {
-                fingerprint = DigestFingerprint.digest(.init(
-                    content: draft.content ?? current.content,
-                    group: draft.groupIdentifier ?? current.groupIdentifier,
-                    sourceType: draft.sourceType ?? current.sourceType,
-                    sourcePath: draft.sourcePath ?? current.sourcePath,
-                    metadata: draft.metadata ?? current.metadata,
-                    comment: draft.comment ?? current.comment,
-                    handwritingName: draft.handwriting?.name ?? current.handwritingName
-                ))
+                fingerprint = DigestFingerprint.digest(
+                    .init(
+                        content: draft.content ?? current.content,
+                        group: draft.groupIdentifier ?? current.groupIdentifier,
+                        sourceType: draft.sourceType ?? current.sourceType,
+                        sourcePath: draft.sourcePath ?? current.sourcePath,
+                        metadata: draft.metadata ?? current.metadata,
+                        comment: draft.comment ?? current.comment,
+                        handwritingName: draft.handwriting?.name ?? current.handwritingName
+                    ))
             }
         }
+
         try await call(
             SNPath.digestUpdate,
             method: "PUT",
-            body: DigestBody(draft: draft, id: id, md5Hash: fingerprint, creationTime: nil, lastModifiedTime: now().milliseconds),
+            body: DigestBody(
+                draft: draft, id: id, md5Hash: fingerprint, creationTime: nil, lastModifiedTime: now().milliseconds),
             changes: true,
             generation: generation
         )
@@ -328,6 +371,7 @@ extension SNDigestClient {
         guard await session.claimDigestWrite(id.rawValue) else {
             throw SNError.rejected(code: Self.busy, message: "another write to digest \(id) is running on this session")
         }
+
         do {
             try await body()
             await session.releaseDigestWrite(id.rawValue)
@@ -355,17 +399,22 @@ extension SNDigestClient {
     ) async throws -> [Item] {
         let generation = if let fixed { fixed } else { await session.loginGeneration() }
         var items: [Item] = []
+
         for page in 1...Self.pageLimit {
-            let answer = try await call(path, body: query(page), changes: false, generation: generation, as: Page<Item>.self)
+            let answer = try await call(
+                path, body: query(page), changes: false, generation: generation, as: Page<Item>.self)
             let rows = answer.rows
             items += rows
             // Without a page count, a short page is the last one.
             let last = answer.totalPages.map { Int64(page) >= $0.value } ?? (rows.count < Self.pageSize)
+
             if rows.isEmpty || last { return items }
         }
+
         throw SNError.malformedResponse("the digest listing ran past \(Self.pageLimit) pages")
     }
 
+    /// Posts a digest-API call and decodes the answer as `Payload`.
     private func call<Payload: Decodable & Sendable>(
         _ path: String,
         method: String = "POST",
@@ -382,6 +431,7 @@ extension SNDigestClient {
         )
     }
 
+    /// The same call for an answer with nothing in it.
     private func call(
         _ path: String,
         method: String = "POST",
@@ -389,7 +439,8 @@ extension SNDigestClient {
         changes: Bool,
         generation: Int? = nil
     ) async throws {
-        _ = try await call(path, method: method, body: body, changes: changes, generation: generation, as: SNChannel.Nothing.self)
+        _ = try await call(
+            path, method: method, body: body, changes: changes, generation: generation, as: SNChannel.Nothing.self)
     }
 }
 
@@ -398,102 +449,152 @@ extension SNDigestClient {
 /// A paged query. `page` and `size` are always sent: the service unboxes both
 /// and fails with a bare `500` on a missing one.
 private struct Query: Encodable {
+    /// The page to read, from 1.
     let page: Int
+    /// How many rows a page holds.
     let size: Int
+    /// Restricts a digest query to one group, by its `uniqueIdentifier`.
     var parentUniqueIdentifier: String?
 }
 
 /// A page of any of the three paged answers; the rows sit under a name of
 /// their own in each.
 private struct Page<Item: Decodable & Sendable>: Decodable, Sendable {
+    /// The number of pages, when the service says.
     let totalPages: WireInt64?
+    /// The rows of this page.
     let rows: [Item]
 
+    /// Server keys of a page: the count and the two names the rows are listed under.
     private enum Keys: String, CodingKey { case totalPages, summaryDOList, summaryInfoVOList }
 
+    /// Reads a page, taking the rows from whichever list name is present.
     init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: Keys.self)
         totalPages = try? container.decodeIfPresent(WireInt64.self, forKey: .totalPages)
-        rows = try container.decodeIfPresent([Item].self, forKey: .summaryDOList)
+        rows =
+            try container.decodeIfPresent([Item].self, forKey: .summaryDOList)
             ?? container.decodeIfPresent([Item].self, forKey: .summaryInfoVOList)
             ?? []
     }
 }
 
+/// Answer to a request for digests by identifier.
 private struct DigestList: Decodable {
+    /// The digests found.
     let summaryDOList: [SNDigest]?
 }
 
+/// Body of a request for a handwriting upload slot.
 private struct HandwritingApply: Encodable {
+    /// The name the handwritten comment's file will have.
     let fileName: String
+    /// The installation name the upload is made under.
     let equipmentNo: String
 }
 
+/// Answer to a handwriting download request.
 private struct HandwritingLink: Decodable {
+    /// Where to fetch the handwritten comment's file.
     let url: String?
 }
 
+/// Answer to a request for the account's tags.
 private struct TagList: Decodable {
+    /// The tags found.
     let summaryTagDOList: [SNDigestTag]?
 }
 
 /// What every "add" answers: the new row's identifier.
 private struct Made: Decodable {
+    /// The identifier of the new row.
     let id: SNDigestID?
 
+    /// The new row's identifier, or an error when the answer named none.
     func identifier() throws -> SNDigestID {
         guard let id else { throw SNError.malformedResponse("the digest API named no new identifier") }
+
         return id
     }
 }
 
+/// Body of the calls that act on one row by identifier.
 private struct ByID: Encodable {
+    /// The row the call acts on.
     let id: SNDigestID
 }
 
+/// Body of the calls that act on several rows.
 private struct ByIDs: Encodable {
+    /// The rows the call acts on.
     let ids: [SNDigestID]
 }
 
+/// Body of a tag creation.
 private struct TagName: Encodable {
+    /// The text of the new tag.
     let name: String
 }
 
+/// Body of a tag rename.
 private struct TagChange: Encodable {
+    /// The tag to rename.
     let id: SNDigestID
+    /// The new text.
     let name: String
 }
 
+/// Body of a group creation.
 private struct NewGroup: Encodable {
+    /// The name digests use to say they belong to this group.
     let uniqueIdentifier: String
+    /// The group's display name.
     let name: String
+    /// The group's description, if any.
     let description: String?
+    /// The fingerprint stored with the group.
     let md5Hash: String
+    /// The creation time in milliseconds.
     let creationTime: Int64
+    /// The time of the last change in milliseconds.
     let lastModifiedTime: Int64
 }
 
+/// Body of a group rename or description change.
 private struct GroupChange: Encodable {
+    /// The group to change.
     let id: SNDigestID
+    /// The group's new name.
     let name: String
+    /// The group's new description, if any.
     let description: String?
+    /// The fingerprint stored with the group.
     let md5Hash: String
+    /// The time of the change in milliseconds.
     let lastModifiedTime: Int64
 }
 
 /// A digest's fields under the service's names, those the draft leaves `nil`
 /// left out — which is what makes an update touch only the rest.
 private struct DigestBody: Encodable {
+    /// The fields to send.
     let draft: SNDigestDraft
+    /// The digest's identifier; `nil` on creation.
     let id: SNDigestID?
+    /// The fingerprint stored with the digest.
     let md5Hash: String?
+    /// The creation time in milliseconds; `nil` on an update.
     let creationTime: Int64?
+    /// The time of the change in milliseconds.
     let lastModifiedTime: Int64
 
+    /// Writes the fields of the draft under the service's names, leaving out those the draft leaves `nil`.
     func encode(to encoder: any Encoder) throws {
         var container = encoder.container(keyedBy: SummaryKeys.self)
         try container.encodeIfPresent(id, forKey: .id)
+
         if id == nil { try container.encodeIfPresent(draft.fileID?.rawValue, forKey: .fileId) }
+
         try container.encodeIfPresent(draft.groupIdentifier, forKey: .parentUniqueIdentifier)
         try container.encodeIfPresent(draft.content, forKey: .content)
         try container.encodeIfPresent(draft.sourcePath, forKey: .sourcePath)
@@ -502,6 +603,7 @@ private struct DigestBody: Encodable {
         try container.encodeIfPresent(draft.tags?.joined(separator: ","), forKey: .tags)
         try container.encodeIfPresent(draft.metadata, forKey: .metadata)
         try container.encodeIfPresent(draft.comment, forKey: .commentStr)
+
         if let handwriting = draft.handwriting {
             try container.encode(handwriting.name, forKey: .commentHandwriteName)
             try container.encode(handwriting.innerName, forKey: .handwriteInnerName)
@@ -510,6 +612,7 @@ private struct DigestBody: Encodable {
             // A new digest without one, which the tablet sends as "".
             try container.encode("", forKey: .commentHandwriteName)
         }
+
         // The author goes in the metadata, as the tablet keeps it.
         try container.encodeIfPresent(md5Hash, forKey: .md5Hash)
         try container.encodeIfPresent(creationTime, forKey: .creationTime)
@@ -527,21 +630,30 @@ private struct DigestBody: Encodable {
 ///
 /// Missing fields contribute an empty string. The service stores the supplied hash.
 enum DigestFingerprint {
+    /// The fingerprint of a group, from its identifier and name.
     static func group(uniqueIdentifier: String, name: String) -> String {
         Digests.md5(Data((uniqueIdentifier + name).utf8))
     }
 
     /// The fields a digest's fingerprint is summed from, in the order summed.
     struct Fields {
+        /// The passage text.
         var content: String?
+        /// The `uniqueIdentifier` of the group it is in.
         var group: String?
+        /// The service's number for the source.
         var sourceType: Int?
+        /// The path of the source file.
         var sourcePath: String?
+        /// The metadata JSON text, with the identifier merged in.
         var metadata: String?
+        /// The typed comment.
         var comment: String?
+        /// The name of the handwritten comment's file.
         var handwritingName: String?
     }
 
+    /// The fingerprint of a digest, from the fields in the order the tablet sums them.
     static func digest(_ fields: Fields) -> String {
         let parts = [
             fields.content, fields.group, fields.sourceType.map(String.init), fields.sourcePath, fields.metadata,
@@ -556,18 +668,25 @@ enum DigestFingerprint {
     /// is nowhere in it to put either.
     static func metadata(_ metadata: String?, uniqueIdentifier: String?, author: String?) throws -> String {
         var object: [String: Any] = [:]
+
         if let metadata, !metadata.isEmpty {
             guard let parsed = try? JSONSerialization.jsonObject(with: Data(metadata.utf8)) as? [String: Any] else {
                 throw SNError.malformedResponse("a digest's metadata must be a JSON object")
             }
+
             object = parsed
         }
+
         if let uniqueIdentifier, object[key] == nil { object[key] = uniqueIdentifier }
+
         if let author { object[authorKey] = author }
+
         let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes])
         return String(decoding: data, as: UTF8.self)
     }
 
+    /// The metadata key under which the tablet stores a digest's own identifier.
     static let key = "unique_identifier"
+    /// The metadata key under which the author is stored.
     static let authorKey = "author"
 }

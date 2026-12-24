@@ -3,15 +3,21 @@
 // found in the LICENSE file.
 
 import Foundation
-@testable import SNCloud
+import Synchronization
 import Testing
 
+@testable import SNCloud
+
+/// Canned reply to the password challenge, carrying the salt and a fixed timestamp.
 private let challenge = ScriptedTransport.Reply.ok(#""randomCode":"testSalt","timestamp":946684801234"#)
 
+/// Returns an in-memory secret store holding only the client identifier.
 private func freshSecrets() -> InMemorySecrets {
     InMemorySecrets([.clientID: testClientID])
 }
 
+/// Pins that a login queries the challenge and then logs in on the apps' host as an app, with device headers, and keeps
+/// the token and trimmed account.
 @Test("A login is the official app's: on the apps' host, as an app, with the device in the headers")
 func logsIn() async throws {
     let transport = ScriptedTransport([challenge, .ok(#""token":"\#(liveToken)""#)])
@@ -21,10 +27,11 @@ func logsIn() async throws {
     #expect(try await session.logIn(account: " a@example.com ", password: "correct horse") == .loggedIn)
 
     let calls = transport.calls
-    #expect(calls.map(\.url?.absoluteString) == [
-        "https://viewer.supernote.com/api/official/user/query/random/code",
-        "https://viewer.supernote.com/api/official/user/account/login/new",
-    ])
+    #expect(
+        calls.map(\.url?.absoluteString) == [
+            "https://viewer.supernote.com/api/official/user/query/random/code",
+            "https://viewer.supernote.com/api/official/user/account/login/new",
+        ])
     #expect(transport.handshakes == 0, "the apps' host was asked for an XSRF token")
 
     let salt = calls[0].jsonBody
@@ -55,6 +62,7 @@ func logsIn() async throws {
     #expect(try await session.isLoggedIn)
 }
 
+/// Pins that a phone login sends the country code in both calls and marks the login method as a phone.
 @Test("A phone login names its country and says it is a phone")
 func logsInWithAPhone() async throws {
     let transport = ScriptedTransport([challenge, .ok(#""token":"\#(liveToken)""#)])
@@ -65,6 +73,7 @@ func logsInWithAPhone() async throws {
     #expect(transport.calls[1].jsonBody["countryCode"] as? Int == 1)
 }
 
+/// Pins that the client identifier is a lowercase UUID made once, kept across a forget and used in the device fields.
 @Test("The installation's identifier is made once and outlives a logout")
 func keepsTheClientID() async throws {
     let secrets = InMemorySecrets()
@@ -78,6 +87,7 @@ func keepsTheClientID() async throws {
     #expect(first.equipmentHeader == "\(first.platform)_\(first.clientID)")
 }
 
+/// Pins that a private cloud login sends every request to the one configured host and asks for no XSRF token.
 @Test("A private cloud is spoken to on its one host, with no XSRF")
 func logsInToAPrivateCloud() async throws {
     let transport = ScriptedTransport([challenge, .ok(#""token":"\#(liveToken)""#)])
@@ -88,9 +98,11 @@ func logsInToAPrivateCloud() async throws {
     )
     _ = try await session.logIn(account: "a@example.com", password: "pw")
     #expect(transport.handshakes == 0)
-    #expect(transport.calls.first?.url?.absoluteString == "http://192.168.1.10:8080/api/official/user/query/random/code")
+    #expect(
+        transport.calls.first?.url?.absoluteString == "http://192.168.1.10:8080/api/official/user/query/random/code")
 }
 
+/// Pins that a wrong password is reported as invalid credentials after two calls, with no retry or sleep.
 @Test("A wrong password is said once and not asked again")
 func refusesAWrongPassword() async throws {
     // The account locks after six; a retry would spend them.
@@ -105,6 +117,8 @@ func refusesAWrongPassword() async throws {
     #expect(try await !session.isLoggedIn)
 }
 
+/// Pins the emailed code login: the code is sent and checked with its key, the token is stored only after the check,
+/// and verifying again with nothing pending fails.
 @Test("A login the service wants confirmed goes by emailed code, the way the app does it")
 func logsInWithAnEmailedCode() async throws {
     let transport = ScriptedTransport([
@@ -142,6 +156,7 @@ func logsInWithAnEmailedCode() async throws {
     await #expect(throws: SNError.noVerificationPending) { try await session.verify(code: "x") }
 }
 
+/// Pins that a rejected verification code keeps the login pending so a later correct code completes it.
 @Test("A wrong code leaves the login pending for another try")
 func keepsTheLoginPendingAfterAWrongCode() async throws {
     let transport = ScriptedTransport([
@@ -157,12 +172,14 @@ func keepsTheLoginPendingAfterAWrongCode() async throws {
     #expect(try await session.isLoggedIn)
 }
 
+/// Pins that asking for a verification code with no login awaiting one fails with no verification pending.
 @Test("A code cannot be asked for without a login waiting for one")
 func refusesACodeWithNothingPending() async throws {
     let session = SNSession(transport: ScriptedTransport([]), secrets: freshSecrets())
     await #expect(throws: SNError.noVerificationPending) { try await session.sendVerificationCode() }
 }
 
+/// Pins that an expired token is removed and reported as session expired while the account is kept.
 @Test("A token past its own expiry is dropped and reported as an ended session")
 func dropsAnExpiredToken() async throws {
     let dead = syntheticToken(claims: #"{"exp":1000}"#)
@@ -174,6 +191,7 @@ func dropsAnExpiredToken() async throws {
     #expect(try secrets.secret(.account) == "a@example.com")
 }
 
+/// Pins that logout clears the token and account but keeps the client identifier when the service answers 503.
 @Test("Logging out forgets the token even when the service cannot be reached")
 func forgetsOnLogoutWhateverTheServiceSays() async throws {
     let secrets = InMemorySecrets([.accessToken: liveToken, .account: "a@example.com", .clientID: testClientID])
@@ -184,6 +202,7 @@ func forgetsOnLogoutWhateverTheServiceSays() async throws {
     #expect(try secrets.secret(.clientID) == testClientID, "the installation's identity went with the session")
 }
 
+/// Pins that logout succeeds when the service says the session had already ended.
 @Test("A session the service already ended logs out without complaint")
 func logsOutOfAnEndedSession() async throws {
     let secrets = InMemorySecrets([.accessToken: liveToken])
@@ -192,6 +211,7 @@ func logsOutOfAnEndedSession() async throws {
     #expect(try secrets.secret(.accessToken) == nil)
 }
 
+/// Pins that a token is returned for a login generation only while it is current, and any token for no generation.
 @Test("A token is handed over for a login only while that login is the current one")
 func pinsATokenToItsLogin() async throws {
     let secrets = InMemorySecrets([.accessToken: liveToken, .account: "a@example.com"])
@@ -206,8 +226,61 @@ func pinsATokenToItsLogin() async throws {
     #expect(try await session.accessToken(forGeneration: nil) == liveToken)
 }
 
+/// Pins that a session start time that cannot be represented makes the socket credentials fail.
 @Test("An unrepresentable session start time fails when forming the channel")
 func unrepresentableSessionStart() async throws {
-    let session = SNSession(secrets: InMemorySecrets([.accessToken: liveToken]), now: { Date(timeIntervalSince1970: 1e20) })
+    let session = SNSession(
+        secrets: InMemorySecrets([.accessToken: liveToken]), now: { Date(timeIntervalSince1970: 1e20) })
     await #expect(throws: SNError.self) { _ = try await session.socketCredentials() }
+}
+
+/// A secret store whose `discard` always fails, standing in for a Keychain
+/// that refuses to delete an item.
+private final class StickySecrets: SNSecretStoring {
+    /// Every value ever kept, by kind; nothing is ever taken out of it.
+    private let storage: Mutex<[SNSecret: String]>
+
+    /// Starts the store with `initial` already in it, so a test can begin
+    /// logged in without a login exchange.
+    init(_ initial: [SNSecret: String]) {
+        storage = Mutex(initial)
+    }
+
+    /// Reads like a working store: whatever was kept, deleted or not.
+    func secret(_ which: SNSecret) throws -> String? {
+        storage.withLock { $0[which] }
+    }
+
+    /// Writes like a working store, replacing what was kept before.
+    func keep(_ value: String, as which: SNSecret) throws {
+        storage.withLock { $0[which] = value }
+    }
+
+    /// Refuses every delete with a permission error and keeps the value, as
+    /// a Keychain that will not remove an item does.
+    func discard(_ which: SNSecret) throws {
+        throw CocoaError(.fileWriteNoPermission)
+    }
+}
+
+/// Refuses a live token on a store that cannot delete it. Pins that
+/// `invalidate` reports the failure, that the token stays in the store, and
+/// that the session still treats it as gone: not logged in, and no token
+/// handed to the next call. A store that can delete reports success.
+@Test("A refused token the store cannot delete is still never sent again")
+func aRefusedTokenTheStoreKeepsIsNotReused() async throws {
+    let secrets = StickySecrets([.accessToken: liveToken, .account: "a@example.com"])
+    let session = SNSession(transport: ScriptedTransport([]), secrets: secrets)
+    #expect(try await session.accessToken() == liveToken)
+
+    #expect(await session.invalidate(liveToken) == false, "a failed discard was reported as a drop")
+    #expect(try secrets.secret(.accessToken) == liveToken)
+    #expect(try await !session.isLoggedIn)
+    #expect(try await session.expiry == nil)
+    await #expect(throws: SNError.notLoggedIn) { _ = try await session.accessToken() }
+
+    let deleting = InMemorySecrets([.accessToken: liveToken])
+    let other = SNSession(transport: ScriptedTransport([]), secrets: deleting)
+    #expect(await other.invalidate(liveToken))
+    #expect(try deleting.secret(.accessToken) == nil)
 }

@@ -20,34 +20,45 @@ import Foundation
 /// fifteen, so a lenient decoder that went through one would hand back the
 /// identifier of a different file.
 struct WireInt64: Decodable, Sendable, Equatable {
+    /// The integer, read from either spelling.
     let value: Int64
 
+    /// Wraps an integer that is already known.
     init(_ value: Int64) { self.value = value }
 
+    /// Decodes a number, or a string holding a number, and fails on anything else.
     init(from decoder: any Decoder) throws {
         let container = try decoder.singleValueContainer()
+
         if let number = try? container.decode(Int64.self) {
             value = number
             return
         }
+
         let text = try container.decode(String.self).trimmingCharacters(in: .whitespaces)
+
         guard let number = Int64(text) else {
             throw DecodingError.dataCorruptedError(in: container, debugDescription: "not an integer: \(text)")
         }
+
         value = number
     }
 }
 
 /// `"Y"`/`"N"`, and a JSON bool where the service sends one.
 struct WireFlag: Decodable, Sendable, Equatable {
+    /// The flag, true only for `"Y"` or a JSON `true`.
     let value: Bool
 
+    /// Decodes a JSON bool or a `"Y"`/`"N"` string.
     init(from decoder: any Decoder) throws {
         let container = try decoder.singleValueContainer()
+
         if let flag = try? container.decode(Bool.self) {
             value = flag
             return
         }
+
         value = try container.decode(String.self).uppercased() == "Y"
     }
 }
@@ -58,11 +69,15 @@ struct WireFlag: Decodable, Sendable, Equatable {
 /// Echoing it in the other form is a coercion nobody has tested, so it is not
 /// made.
 enum WireEcho: Codable, Sendable, Equatable {
+    /// The scalar arrived as a number.
     case number(Int64)
+    /// The scalar arrived as a string.
     case text(String)
 
+    /// Decodes a number if it is one, and a string otherwise.
     init(from decoder: any Decoder) throws {
         let container = try decoder.singleValueContainer()
+
         if let number = try? container.decode(Int64.self) {
             self = .number(number)
         } else {
@@ -70,8 +85,10 @@ enum WireEcho: Codable, Sendable, Equatable {
         }
     }
 
+    /// Encodes the scalar in the form it arrived in.
     func encode(to encoder: any Encoder) throws {
         var container = encoder.singleValueContainer()
+
         switch self {
         case .number(let number): try container.encode(number)
         case .text(let text): try container.encode(text)
@@ -79,21 +96,25 @@ enum WireEcho: Codable, Sendable, Equatable {
     }
 }
 
+/// Conversion of a `Date` to the service's millisecond timestamps.
 extension Date {
     /// Milliseconds since the epoch, the service's one unit of time.
     var milliseconds: Int64 {
         get throws { try wireMilliseconds(rounded: .toNearestOrAwayFromZero) }
     }
 
+    /// The milliseconds since the epoch, rounded by `rule`. Throws if the value does not fit in 64 bits.
     func wireMilliseconds(rounded rule: FloatingPointRoundingRule) throws -> Int64 {
         // A Date can exceed the wire range, including after a round trip through Double.
         guard let value = Int64(exactly: (timeIntervalSince1970 * 1000).rounded(rule)) else {
             throw SNError.malformedResponse("date is outside the millisecond timestamp range")
         }
+
         return value
     }
 }
 
+/// Lenient readers for the service's loosely typed fields. Each returns `nil` instead of failing the whole row.
 extension KeyedDecodingContainer {
     /// A millisecond timestamp, as a number or a string; `nil` for anything
     /// else. One specification calls these date-time strings and every client
@@ -101,6 +122,7 @@ extension KeyedDecodingContainer {
     /// neither is dropped rather than allowed to fail a whole listing.
     func milliseconds(_ key: Key) -> Date? {
         guard let raw = try? decodeIfPresent(WireInt64.self, forKey: key) else { return nil }
+
         return Date(timeIntervalSince1970: TimeInterval(raw.value) / 1000)
     }
 
@@ -109,7 +131,9 @@ extension KeyedDecodingContainer {
     /// own server. `nil` for anything else.
     func instant(_ key: Key) -> Date? {
         if let date = time(key) { return date }
+
         guard let text = self.text(key) else { return nil }
+
         return javaDateFormatters.lazy.compactMap { $0.date(from: text) }.first
     }
 
@@ -117,6 +141,7 @@ extension KeyedDecodingContainer {
     /// a column may not be null — a task with no due date has `dueTime: 0`.
     func time(_ key: Key) -> Date? {
         guard let date = milliseconds(key), date.timeIntervalSince1970 != 0 else { return nil }
+
         return date
     }
 
@@ -124,6 +149,7 @@ extension KeyedDecodingContainer {
     /// `null` for the same absence.
     func text(_ key: Key) -> String? {
         guard let value = try? decodeIfPresent(String.self, forKey: key), !value.isEmpty else { return nil }
+
         return value
     }
 
@@ -151,6 +177,7 @@ private let javaDateFormatters: [DateFormatter] = [
     return formatter
 }
 
+/// Removing duplicate rows from listings.
 extension Array {
     /// One element per identifier, the **last** one where a page listing
     /// handed the same row twice — which offset paging does when a row changes
@@ -164,25 +191,32 @@ extension Array {
 /// A row of a listing, with the deleted mark the service may put on it — the
 /// to-do lists and tasks, the digests and their groups all carry `isDeleted`.
 struct Marked<Value: Decodable & Sendable>: Decodable, Sendable {
+    /// The row itself.
     let value: Value
+    /// True when the service marked the row `isDeleted`.
     let deleted: Bool
 
+    /// The one key read besides the row's own fields.
     private enum Keys: String, CodingKey { case isDeleted }
 
+    /// Decodes the row, then reads its deleted mark. A missing mark means not deleted.
     init(from decoder: any Decoder) throws {
         value = try Value(from: decoder)
         deleted = try decoder.container(keyedBy: Keys.self).flag(.isDeleted) ?? false
     }
 }
 
+/// Dropping deleted rows from listings of `Marked` values.
 extension Array {
     /// A later tombstone hides an earlier row, so claim each ID before checking deletion.
     func liveValues<Value: Identifiable>() -> [Value] where Element == Marked<Value> {
         var seen: Set<Value.ID> = []
         var live: [Value] = []
+
         for row in reversed() where seen.insert(row.value.id).inserted && !row.deleted {
             live.append(row.value)
         }
+
         live.reverse()
         return live
     }

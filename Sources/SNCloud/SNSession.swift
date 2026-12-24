@@ -19,8 +19,9 @@ public enum SNLoginOutcome: Sendable, CaseIterable {
     case verificationRequired
 }
 
-// Equality spelled out rather than synthesised; see `SNError`.
+/// Equality spelled out rather than synthesised; see `SNError`.
 extension SNLoginOutcome {
+    /// Two outcomes are equal when they are the same case.
     public static func == (lhs: SNLoginOutcome, rhs: SNLoginOutcome) -> Bool {
         switch (lhs, rhs) {
         case (.loggedIn, .loggedIn), (.verificationRequired, .verificationRequired): true
@@ -47,11 +48,21 @@ public actor SNSession {
     /// mid-request is a refusal in the middle of a transfer.
     static let expiryMargin: TimeInterval = 5 * 60
 
+    /// The shared HTTP layer that sends this session's calls with retries.
     let channel: SNChannel
+    /// Where the access token and the installation's client identifier are kept.
     private let secrets: any SNSecretStoring
+    /// The clock that decides whether a token has run out; tests replace it.
     private let now: @Sendable () -> Date
 
+    /// The token in memory, so a call does not read the store each time.
     private var cachedToken: String?
+
+    /// The last token the service refused. It is never handed out again, even
+    /// when the store could not be made to forget it: a store whose `discard`
+    /// failed still holds it, and reading it back would send a token this
+    /// session already knows is dead.
+    private var refusedToken: String?
 
     /// A login the service wants confirmed by email, between `logIn` and
     /// `verify(code:)`.
@@ -89,6 +100,7 @@ public actor SNSession {
         if let kept = try secrets.secret(.clientID), !kept.isEmpty {
             return SNDeviceIdentity(clientID: kept)
         }
+
         let made = SNDeviceIdentity(clientID: UUID().uuidString.lowercased())
         try secrets.keep(made.clientID, as: .clientID)
         return made
@@ -104,9 +116,11 @@ public actor SNSession {
             SNRequest.versionHeader: SNRequest.protocolVersion,
             SNRequest.equipmentHeader: identity.equipmentHeader,
         ]
+
         if withChannel, let token {
             headers[SNRequest.channelHeader] = identity.channel(token: token, started: try started.get())
         }
+
         return headers
     }
 
@@ -116,6 +130,7 @@ public actor SNSession {
         (try accessToken(), try identity().socketType, try started.get())
     }
 
+    /// Creates a session over the given host set, transport and secret store.
     public init(
         endpoints: SNEndpoints = .official,
         transport: any SNTransporting = SNURLSessionTransport(),
@@ -130,6 +145,7 @@ public actor SNSession {
         self.started = Result { try String(now().wireMilliseconds(rounded: .towardZero)) }
     }
 
+    /// The hosts this session's calls go to.
     public var endpoints: SNEndpoints { channel.endpoints }
 
     /// Whether there is a token that has not run out by its own `exp`. The
@@ -137,7 +153,8 @@ public actor SNSession {
     public var isLoggedIn: Bool {
         get throws {
             guard let token = try cachedToken ?? secrets.secret(.accessToken) else { return false }
-            return Self.isUsable(token, at: now())
+
+            return token != refusedToken && Self.isUsable(token, at: now())
         }
     }
 
@@ -146,10 +163,14 @@ public actor SNSession {
         get throws { try secrets.secret(.account) }
     }
 
-    /// When the token in hand stops being accepted, where it says.
+    /// When the token in hand stops being accepted, where it says. `nil` for
+    /// a token the service has already refused, which is not in hand at all.
     public var expiry: Date? {
         get throws {
-            guard let token = try cachedToken ?? secrets.secret(.accessToken) else { return nil }
+            guard let token = try cachedToken ?? secrets.secret(.accessToken), token != refusedToken else {
+                return nil
+            }
+
             return AccessTokenClaims.expiry(of: token)
         }
     }
@@ -171,7 +192,9 @@ public actor SNSession {
     /// the official client is seen making on the wire.
     public func logIn(account: String, password: String, countryCode: Int? = nil) async throws -> SNLoginOutcome {
         let account = account.trimmingCharacters(in: .whitespacesAndNewlines)
+
         guard !account.isEmpty, !password.isEmpty else { throw SNError.invalidCredentials }
+
         generation += 1
         let session = generation
         pending = nil
@@ -181,7 +204,9 @@ public actor SNSession {
         // the cookie-backed token lookup would act on — over this one's: the
         // overtaken attempt's answers arrive stamped with an epoch that is gone.
         let epoch = await channel.browser.forgetAll()
+
         guard session == generation else { throw SNError.notLoggedIn }
+
         // Reset cookies even if deleting the preceding token fails.
         try secrets.discard(.accessToken)
 
@@ -195,10 +220,12 @@ public actor SNSession {
             epoch: epoch,
             as: Challenge.self
         )
+
         // Overtaken while the salt was on its way: the login it was for has
         // been forgotten or replaced, and sending it would open a session —
         // cookies and all — that nobody asked for any more.
         guard session == generation else { throw SNError.notLoggedIn }
+
         let request = LoginRequest(
             account: account,
             password: Digests.password(password, salt: challenge.randomCode),
@@ -206,17 +233,20 @@ public actor SNSession {
             timestamp: challenge.timestamp,
             devices: try identity().platform
         )
+
         // A login is not retried on a 5xx: the salt it carries is spent the
         // moment the server reads it, and a second send of the same digest is
         // a wrong password.
         do {
             let answer = try await channel.call(
-                SNPath.login, body: request, token: nil, headers: headers, changes: true, epoch: epoch, as: TokenAnswer.self
+                SNPath.login, body: request, token: nil, headers: headers, changes: true, epoch: epoch,
+                as: TokenAnswer.self
             )
             try keep(answer.token, for: account, session: session)
             return .loggedIn
         } catch SNError.verificationRequired {
             guard session == generation else { throw SNError.notLoggedIn }
+
             pending = PendingVerification(attempt: session, epoch: epoch, account: account)
             Log.supernote.info("login wants an emailed code")
             return .verificationRequired
@@ -236,9 +266,11 @@ public actor SNSession {
         guard let verification = pending, verification.account.contains("@") else {
             throw SNError.noVerificationPending
         }
+
         try await overtakenAsNotPending(verification.attempt) { try await requestCode(for: verification) }
     }
 
+    /// Asks the service to email a verification code and keeps the key that the code will be checked against.
     private func requestCode(for pendingVerification: PendingVerification) async throws {
         var verification = pendingVerification
         let sent = try await channel.call(
@@ -250,11 +282,13 @@ public actor SNSession {
             epoch: verification.epoch,
             as: CodeKey.self
         )
+
         // The attempt may have been forgotten or replaced while the code was on
         // its way; restoring it then would revive a login the person ended.
         guard pending?.attempt == verification.attempt, generation == verification.attempt else {
             throw SNError.noVerificationPending
         }
+
         verification.validCodeKey = sent.validCodeKey
         pending = verification
         Log.supernote.info("verification code sent")
@@ -268,6 +302,7 @@ public actor SNSession {
         guard let verification = pending, let key = verification.validCodeKey else {
             throw SNError.noVerificationPending
         }
+
         try await overtakenAsNotPending(verification.attempt) {
             try await completeLogin(verification, key: key, code: code)
         }
@@ -282,13 +317,17 @@ public actor SNSession {
             try await step()
         } catch {
             guard attempt == generation else { throw SNError.noVerificationPending }
+
             throw error
         }
     }
 
+    /// Checks the code, logs in with it and stores the token, giving up if the attempt was replaced meanwhile.
     private func completeLogin(_ verification: PendingVerification, key: String, code: String) async throws {
         let session = verification.attempt
+
         guard session == generation else { throw SNError.noVerificationPending }
+
         let code = code.trimmingCharacters(in: .whitespacesAndNewlines)
         let headers = try appHeaders(token: nil, channel: false)
         // The app checks the code first and logs in with it second; a wrong
@@ -301,7 +340,9 @@ public actor SNSession {
             changes: false,
             epoch: verification.epoch
         )
+
         guard session == generation else { throw SNError.noVerificationPending }
+
         let answer = try await channel.call(
             SNPath.appCodeLogin,
             body: CodeLoginRequest(
@@ -316,11 +357,15 @@ public actor SNSession {
             epoch: verification.epoch,
             as: OptionalTokenAnswer.self
         )
+
         guard session == generation else { throw SNError.noVerificationPending }
+
         guard let token = answer.token, !token.isEmpty else {
             throw SNError.malformedResponse("the verified login answered with no token")
         }
+
         try keep(token, for: verification.account, session: session)
+
         if pending?.attempt == session { pending = nil }
     }
 
@@ -351,10 +396,13 @@ public actor SNSession {
         } catch {
             failure = error
         }
+
         // Overtaken by a login: the session this logout was about is gone, and
         // its answer — whatever it was — is news about nothing current.
         guard session == generation else { return }
+
         try await forget()
+
         if let failure { throw failure }
     }
 
@@ -370,8 +418,11 @@ public actor SNSession {
         pending = nil
         var failure: (any Error)?
         do { try secrets.discard(.accessToken) } catch { failure = error }
+
         do { try secrets.discard(.account) } catch { failure = failure ?? error }
+
         await channel.browser.forgetAll()
+
         if let failure { throw failure }
     }
 
@@ -384,6 +435,7 @@ public actor SNSession {
     /// slip in between. `nil` asks for whichever is current.
     func accessToken(forGeneration expected: Int?) throws -> String {
         if let expected, expected != generation { throw SNError.notLoggedIn }
+
         return try accessToken()
     }
 
@@ -392,29 +444,62 @@ public actor SNSession {
     /// The token to send, or why there is none.
     func accessToken() throws -> String {
         if let cachedToken, Self.isUsable(cachedToken, at: now()) { return cachedToken }
-        guard let stored = try secrets.secret(.accessToken) else { throw SNError.notLoggedIn }
+
+        guard let stored = try secrets.secret(.accessToken), stored != refusedToken else {
+            throw SNError.notLoggedIn
+        }
+
         guard Self.isUsable(stored, at: now()) else {
             // Dead by its own word: kept, it would be sent and refused on every
-            // call until somebody noticed.
-            try? secrets.discard(.accessToken)
+            // call until somebody noticed. A store that cannot forget it is
+            // harmless — the next call reads it, finds it expired again and
+            // sends nothing — but is worth a line.
+            do {
+                try secrets.discard(.accessToken)
+            } catch {
+                Log.supernote.error(
+                    "expired access token could not be removed from the store: \(String(describing: error), .public)"
+                )
+            }
+
             cachedToken = nil
             throw SNError.sessionExpired
         }
+
         cachedToken = stored
         return stored
     }
 
-    /// Drop `refused` after the service turned it down.
+    /// Drop `refused` after the service turned it down, and say whether the
+    /// store no longer holds it.
     ///
     /// Only that token: the client runs calls side by side, and a login that
     /// completed between a refusal going out and coming back put a new token in
     /// the store which this refusal is not about.
-    func invalidate(_ refused: String) {
+    ///
+    /// `false` when the store could not be read or could not forget the token.
+    /// The session stops using it either way — `refusedToken` keeps the next
+    /// call from reading it back — but a token left in the Keychain is the
+    /// store's failure to report, not a drop to log as done.
+    @discardableResult
+    func invalidate(_ refused: String) -> Bool {
         if cachedToken == refused { cachedToken = nil }
-        if (try? secrets.secret(.accessToken)) == refused {
-            try? secrets.discard(.accessToken)
+
+        refusedToken = refused
+
+        do {
+            if try secrets.secret(.accessToken) == refused {
+                try secrets.discard(.accessToken)
+            }
+        } catch {
+            Log.supernote.error(
+                "access token refused by the service, but the store kept it: \(String(describing: error), .public)"
+            )
+            return false
         }
+
         Log.supernote.info("access token refused by the service: dropped")
+        return true
     }
 
     // MARK: - Inside
@@ -424,39 +509,54 @@ public actor SNSession {
     /// token does not expire, and the service will say so if it disagrees.
     static func isUsable(_ token: String, at now: Date) -> Bool {
         guard let expiry = AccessTokenClaims.expiry(of: token) else { return true }
+
         return expiry.timeIntervalSince(now) > expiryMargin
     }
 
+    /// A login that waits for its emailed code, between `logIn` and `verify(code:)`.
     private struct PendingVerification {
+        /// The login attempt number this verification belongs to; compared with `generation`.
         let attempt: Int
         /// The browser conversation the login began, which its emailed-code
         /// steps continue.
         let epoch: Int
+        /// The email address the code is sent to.
         let account: String
+        /// The key the service issued with the code; `nil` until the code has been sent.
         var validCodeKey: String?
     }
 }
 
 // MARK: - Wire shapes
 
+/// The body of the first login call, which asks for the random code.
 private struct ChallengeRequest: Encodable {
+    /// The account name, an email address or a phone number.
     let account: String
+    /// The country calling code for a phone number, `nil` otherwise.
     let countryCode: Int?
 
+    /// The keys of the request body.
     enum CodingKeys: String, CodingKey { case account, countryCode }
 
     /// `countryCode` as an explicit null, as the app sends it.
     func encode(to encoder: any Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(account, forKey: .account)
-        if let countryCode { try container.encode(countryCode, forKey: .countryCode) } else {
+
+        if let countryCode {
+            try container.encode(countryCode, forKey: .countryCode)
+        } else {
             try container.encodeNil(forKey: .countryCode)
         }
     }
 }
 
+/// The answer to the random-code call.
 private struct Challenge: Decodable {
+    /// The code that salts the password hash.
     let randomCode: String
+    /// The server's time, which the login body must echo back.
     let timestamp: WireEcho
 }
 
@@ -464,16 +564,23 @@ private struct Challenge: Decodable {
 /// `equipmentNo` and `browser` as explicit nulls, and an encoder that dropped
 /// them would be sending a body nobody has seen accepted.
 private struct LoginRequest: Encodable {
+    /// The account name, an email address or a phone number.
     let account: String
+    /// The password hash computed from the random code.
     let password: String
+    /// The country calling code for a phone number, `nil` otherwise.
     let countryCode: Int?
+    /// The timestamp taken from the random-code answer.
     let timestamp: WireEcho
+    /// The installation's platform name, sent as the app does.
     let devices: String
 
+    /// The keys of the login body, in the order the app sends them.
     enum CodingKeys: String, CodingKey {
         case account, equipment, loginMethod, password, countryCode, equipmentNo, timestamp, browser, language, devices
     }
 
+    /// Writes the body with `equipment`, `loginMethod` and the app's explicit nulls.
     func encode(to encoder: any Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(account, forKey: .account)
@@ -482,9 +589,13 @@ private struct LoginRequest: Encodable {
         // with — and 2 for everything else.
         try container.encode(countryCode == nil ? 2 : 1, forKey: .loginMethod)
         try container.encode(password, forKey: .password)
-        if let countryCode { try container.encode(countryCode, forKey: .countryCode) } else {
+
+        if let countryCode {
+            try container.encode(countryCode, forKey: .countryCode)
+        } else {
             try container.encodeNil(forKey: .countryCode)
         }
+
         try container.encodeNil(forKey: .equipmentNo)
         try container.encode(timestamp, forKey: .timestamp)
         try container.encodeNil(forKey: .browser)
@@ -493,32 +604,46 @@ private struct LoginRequest: Encodable {
     }
 }
 
+/// The body that asks the service to email a verification code.
 private struct MailCodeRequest: Encodable {
+    /// The address that receives the code.
     let email: String
+    /// The language of the email.
     let language: String
 }
 
+/// The answer to the code request: the key that identifies the issued code.
 private struct CodeKey: Decodable {
+    /// Sent back with the code when it is checked.
     let validCodeKey: String
 }
 
+/// The body that checks a verification code before logging in with it.
 private struct CheckCodeRequest: Encodable {
+    /// The code as the person typed it.
     let validCode: String
+    /// The key returned when the code was requested.
     let validCodeKey: String
 }
 
 /// `user/sms/login`, which the app uses for an emailed code as well: the
 /// telephone and country code are null for an email address.
 private struct CodeLoginRequest: Encodable {
+    /// The address the code was emailed to.
     let email: String
+    /// The code as the person typed it.
     let validCode: String
+    /// The key returned when the code was requested.
     let validCodeKey: String
+    /// The installation's platform name, sent as the app does.
     let devices: String
 
+    /// The keys of the code-login body.
     enum CodingKeys: String, CodingKey {
         case countryCode, equipment, telephone, validCode, validCodeKey, devices, email
     }
 
+    /// Writes the body with `equipment` and the null `countryCode` and `telephone`.
     func encode(to encoder: any Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encodeNil(forKey: .countryCode)
@@ -531,46 +656,62 @@ private struct CodeLoginRequest: Encodable {
     }
 }
 
+/// The login answer, in which the token must be present.
 private struct TokenAnswer: Decodable {
+    /// The access token (a JWT).
     let token: String
 }
 
+/// The code-login answer, in which a missing token is reported as a malformed response.
 private struct OptionalTokenAnswer: Decodable {
+    /// The access token, or `nil` when the service sent none.
     let token: String?
 }
 
-// Claims a session keeps for the clients on it, so that two of them do not
-// step on one another.
+/// Claims a session keeps for the clients on it, so that two of them do not
+/// step on one another.
 extension SNSession {
+    /// Marks the device's sync as running; `false` when one already is on this session.
     func claimSyncLock(for equipmentNo: String) -> Bool {
         syncLocks.insert(equipmentNo).inserted
     }
 
+    /// Clears the running mark of a device's sync.
     func releaseSyncLock(for equipmentNo: String) {
         syncLocks.remove(equipmentNo)
     }
 
+    /// Marks a digest as being written; `false` when a write to it is already running.
     func claimDigestWrite(_ id: Int64) -> Bool {
         digestWrites.insert(id).inserted
     }
 
+    /// Clears the running mark of a digest write.
     func releaseDigestWrite(_ id: Int64) {
         digestWrites.remove(id)
     }
 }
 
+/// Storing a successful login.
 extension SNSession {
+    /// Saves the account and then the token, unless the login attempt was forgotten while it ran.
     private func keep(_ token: String, for account: String, session: Int) throws {
         guard !token.isEmpty else { throw SNError.malformedResponse("the login answered with no token") }
+
         guard session == generation else {
             Log.supernote.info("a login finished after the session was forgotten: dropping its token")
             throw SNError.notLoggedIn
         }
+
         // The account is metadata; publish the usable token only after it
         // is saved. A failed write leaves no token paired with another account.
         try secrets.keep(account, as: .account)
         try secrets.keep(token, as: .accessToken)
         cachedToken = token
+
+        // The service has just issued it, so it is good whatever it was before.
+        if refusedToken == token { refusedToken = nil }
+
         Log.supernote.info("logged in, access token \(token, .secret)")
     }
 }

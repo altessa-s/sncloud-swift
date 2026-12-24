@@ -26,9 +26,12 @@ import RedactLog
 /// client takes the lock only inside `withSyncLock`, for a host that wants its
 /// own changes not to interleave with a tablet's.
 public actor SNDeviceClient {
+    /// The login the calls are made under; it also supplies the device identity.
     let session: SNSession
+    /// The transport every call goes through.
     let channel: SNChannel
 
+    /// A client over `session`, sharing its login and channel.
     public init(session: SNSession) {
         self.session = session
         self.channel = session.channel
@@ -53,12 +56,14 @@ public actor SNDeviceClient {
     /// UltraBridge reads only an identifier from this call and
     /// lists the root whatever the path says; against it, use `list(folder:)`.
     public func list(path: String = "/", recursive: Bool = false) async throws -> [SNDeviceEntry] {
-        let entries = try await call(
-            SNPath.deviceList,
-            body: ListByPath(equipmentNo: try await equipmentNo, path: DevicePath.absolute(path), recursive: recursive),
-            changes: false,
-            as: Listing.self
-        ).entries ?? []
+        let entries =
+            try await call(
+                SNPath.deviceList,
+                body: ListByPath(
+                    equipmentNo: try await equipmentNo, path: DevicePath.absolute(path), recursive: recursive),
+                changes: false,
+                as: Listing.self
+            ).entries ?? []
         // One folder's listing names that folder for each entry; reading it so
         // is certain where `SNDeviceEntry.place` has to guess.
         return recursive ? entries : entries.map { $0.listed(in: path) }
@@ -95,7 +100,8 @@ public actor SNDeviceClient {
     /// How much of the account's storage is in use, and how much the plan
     /// allocates.
     public func spaceUsage() async throws -> SNSpaceUsage {
-        try await call(SNPath.deviceSpace, body: Device(equipmentNo: try await equipmentNo), changes: false, as: SNSpaceUsage.self)
+        try await call(
+            SNPath.deviceSpace, body: Device(equipmentNo: try await equipmentNo), changes: false, as: SNSpaceUsage.self)
     }
 
     // MARK: - Changing
@@ -109,11 +115,14 @@ public actor SNDeviceClient {
     public func createFolder(atPath path: String, autorename: Bool = false) async throws -> SNDeviceEntry {
         let answer = try await call(
             SNPath.deviceCreateFolder,
-            body: CreateFolder(equipmentNo: try await equipmentNo, path: DevicePath.absolute(path), autorename: autorename),
+            body: CreateFolder(
+                equipmentNo: try await equipmentNo, path: DevicePath.absolute(path), autorename: autorename),
             changes: true,
             as: Created.self
         )
+
         guard let folder = answer.metadata else { throw SNError.malformedResponse("create_folder_v2 named no folder") }
+
         return folder
     }
 
@@ -138,7 +147,8 @@ public actor SNDeviceClient {
     public func move(_ id: SNFileID, toPath path: String, autorename: Bool = false) async throws -> SNDeviceEntry? {
         try await call(
             SNPath.deviceMove,
-            body: Relocate(equipmentNo: try await equipmentNo, id: id, toPath: DevicePath.absolute(path), autorename: autorename),
+            body: Relocate(
+                equipmentNo: try await equipmentNo, id: id, toPath: DevicePath.absolute(path), autorename: autorename),
             changes: true,
             as: Found.self
         ).entriesVO
@@ -149,7 +159,8 @@ public actor SNDeviceClient {
     public func copy(_ id: SNFileID, toPath path: String, autorename: Bool = false) async throws -> SNDeviceEntry? {
         try await call(
             SNPath.deviceCopy,
-            body: Relocate(equipmentNo: try await equipmentNo, id: id, toPath: DevicePath.absolute(path), autorename: autorename),
+            body: Relocate(
+                equipmentNo: try await equipmentNo, id: id, toPath: DevicePath.absolute(path), autorename: autorename),
             changes: true,
             as: Found.self
         ).entriesVO
@@ -168,18 +179,25 @@ public actor SNDeviceClient {
         onProgress: @escaping TransferProgress = { _, _ in }
     ) async throws -> URL {
         let link = try await call(
-            SNPath.deviceDownload, body: ByID(equipmentNo: try await equipmentNo, id: id), changes: false, as: DeviceLink.self
+            SNPath.deviceDownload, body: ByID(equipmentNo: try await equipmentNo, id: id), changes: false,
+            as: DeviceLink.self
         )
+
         guard let url = URL(string: link.url) else { throw SNError.malformedResponse("download_v3 link is not a URL") }
+
         let declared = link.size?.value ?? Transfers.downloadLimit
+
         if let range, range.lowerBound < 0 || range.upperBound == .max {
             throw SNError.malformedResponse("a byte range must start at zero or later: \(range)")
         }
+
         let limit = range.map { min($0.upperBound - $0.lowerBound + 1, declared) } ?? declared
         // A private cloud's link to its own storage, onto the address this
         // client was given, as the web API's downloads do.
         return try await Transfers(channel: channel)
-            .fetch(url.servedFrom(channel.endpoints.appHost), limit: limit, md5: link.contentHash, range: range, onProgress: onProgress)
+            .fetch(
+                url.servedFrom(channel.endpoints.appHost), limit: limit, md5: link.contentHash, range: range,
+                onProgress: onProgress)
     }
 
     /// Upload a file to `path` — the whole destination, file name included —
@@ -201,7 +219,9 @@ public actor SNDeviceClient {
     ) async throws -> SNDeviceEntry {
         let destination = DevicePath.absolute(path)
         let name = DevicePath.name(of: destination)
+
         guard !name.isEmpty else { throw SNError.malformedResponse("an upload needs a file name: \(path)") }
+
         let folder = DevicePath.uploadFolder(of: destination)
         let original = try Original.measure(file, name: name)
         // Every step runs on whichever token the session holds when it runs;
@@ -216,7 +236,8 @@ public actor SNDeviceClient {
             as: UploadSlot.self
         )
         let signer = channel.s3Signer(session: session, fileServer: slot.fileServer, generation: login)
-        let server = FormServer(host: channel.endpoints.appHost, token: try await session.accessToken(forGeneration: login))
+        let server = FormServer(
+            host: channel.endpoints.appHost, token: try await session.accessToken(forGeneration: login))
         let innerName = try await Transfers(channel: channel)
             .send(original, to: slot, signer: signer, server: server, onProgress: onProgress)
         let entry = try await call(
@@ -241,7 +262,9 @@ public actor SNDeviceClient {
     @discardableResult
     public func upload(_ data: Data, toPath path: String) async throws -> SNDeviceEntry {
         let file = try ScratchFile.write(data)
+
         defer { try? FileManager.default.removeItem(at: file) }
+
         return try await upload(contentsOf: file, toPath: path)
     }
 
@@ -271,7 +294,9 @@ public actor SNDeviceClient {
         // shares the name has to be told no here instead.
         let generation = await session.loginGeneration()
         let name = try await equipmentNo
+
         guard await session.claimSyncLock(for: name) else { throw SNError.syncLocked }
+
         // Released before this returns or throws, by every route — awaited,
         // not left to a task, so that the next scope on the same name is not
         // told no by a release still in flight.
@@ -296,6 +321,7 @@ public actor SNDeviceClient {
             generation: generation, as: SyncStarted.self
         )
         let result: T
+
         do {
             result = try await body(started.synType?.value ?? true)
         } catch {
@@ -306,12 +332,15 @@ public actor SNDeviceClient {
             } catch let release {
                 Log.supernote.error("the sync lock was not released: \(String(describing: release), .public)")
             }
+
             throw error
         }
+
         try await endSync(succeeded: true, generation: generation)
         return result
     }
 
+    /// Releases the sync lock, telling the server whether the changes made under it went through.
     private func endSync(succeeded: Bool, generation: Int) async throws {
         _ = try await call(
             SNPath.deviceSyncEnd, body: SyncEnd(equipmentNo: try await equipmentNo, flag: succeeded ? "Y" : "N"),
@@ -321,6 +350,7 @@ public actor SNDeviceClient {
 
     // MARK: - Inside
 
+    /// Posts `body` to the app host as a device-API call and decodes the answer as `Payload`.
     private func call<Payload: Decodable & Sendable>(
         _ path: String,
         body: some Encodable & Sendable,
@@ -331,10 +361,12 @@ public actor SNDeviceClient {
         // Every device-API call is a call of a sync to the official app, and
         // carries `channel`.
         try await channel.call(
-            path, on: .app, body: body, by: session, channel: true, changes: changes, generation: generation, as: Payload.self
+            path, on: .app, body: body, by: session, channel: true, changes: changes, generation: generation,
+            as: Payload.self
         )
     }
 
+    /// The same call for an answer with nothing in it.
     private func call(_ path: String, body: some Encodable & Sendable, changes: Bool) async throws {
         _ = try await call(path, body: body, changes: changes, as: SNChannel.Nothing.self)
     }
@@ -366,13 +398,19 @@ enum DevicePath {
 
 // MARK: - Wire shapes
 
+/// Body of the calls that name only the device: the space query and the sync start.
 private struct Device: Encodable {
+    /// The installation name the server files the call under.
     let equipmentNo: String
 }
 
+/// Body of a listing of the folder at a path.
 private struct ListByPath: Encodable {
+    /// The installation name the server files the call under.
     let equipmentNo: String
+    /// The folder to list, spelled as `DevicePath.absolute` spells it.
     let path: String
+    /// Whether to list everything below the folder, not only its children.
     let recursive: Bool
 }
 
@@ -381,90 +419,142 @@ private struct ListByPath: Encodable {
 /// lists the root instead. Every other call takes it quoted, as the tablets
 /// send it — see `SNFileID`.
 private struct ListByID: Encodable {
+    /// The installation name the server files the call under.
     let equipmentNo: String
+    /// The folder's identifier, sent as a number.
     let id: Int64
+    /// Whether to list everything below the folder, not only its children.
     let recursive: Bool
 }
 
+/// Body of the calls that act on an entry by identifier.
 private struct ByID: Encodable {
+    /// The installation name the server files the call under.
     let equipmentNo: String
+    /// The entry the call acts on.
     let id: SNFileID
 }
 
+/// Body of the calls that act on an entry by path.
 private struct ByPath: Encodable {
+    /// The installation name the server files the call under.
     let equipmentNo: String
+    /// The path of the entry.
     let path: String
 }
 
+/// Body of a folder creation.
 private struct CreateFolder: Encodable {
+    /// The installation name the server files the call under.
     let equipmentNo: String
+    /// The path of the folder to create.
     let path: String
+    /// Whether the server renames the folder when the path is taken, instead of failing.
     let autorename: Bool
 }
 
+/// Body of a move or rename of an entry to a new path.
 private struct Relocate: Encodable {
+    /// The installation name the server files the call under.
     let equipmentNo: String
+    /// The entry to move.
     let id: SNFileID
+    /// The path it ends up at.
     let toPath: String
+    /// Whether the server renames the entry when the path is taken, instead of failing.
     let autorename: Bool
 
+    /// Spells `toPath` as the server's `to_path`.
     enum CodingKeys: String, CodingKey {
+        /// Keys that go out under their own names.
         case equipmentNo, id, autorename
+        /// The server's snake-case spelling of the destination.
         case toPath = "to_path"
     }
 }
 
 /// `size` a number, as the official app sends it.
 private struct Apply: Encodable {
+    /// The installation name the server files the call under.
     let equipmentNo: String
+    /// The folder the file goes into, in the form `DevicePath.uploadFolder` produces.
     let path: String
+    /// The name the file is stored under.
     let fileName: String
+    /// The number of bytes to be uploaded.
     let size: Int64
 }
 
 /// The finish request sends a numeric `size` and a snake-case `content_hash`.
 private struct Finish: Encodable {
+    /// The installation name the server files the call under.
     let equipmentNo: String
+    /// The folder the file went into, in the form `DevicePath.uploadFolder` produces.
     let path: String
+    /// The name the file is stored under.
     let fileName: String
+    /// The MD5 of the uploaded bytes.
     let contentHash: String
+    /// The name of the stored object, taken from the `upload/apply` answer.
     let innerName: String
+    /// The number of bytes uploaded.
     let size: Int64
 
+    /// Spells `contentHash` as the server's `content_hash`.
     enum CodingKeys: String, CodingKey {
+        /// Keys that go out under their own names.
         case equipmentNo, path, fileName, innerName, size
+        /// The server's snake-case spelling of the hash.
         case contentHash = "content_hash"
     }
 }
 
+/// Body that ends a sync and says how it went.
 private struct SyncEnd: Encodable {
+    /// The installation name that took the lock.
     let equipmentNo: String
+    /// `Y` when the sync succeeded, `N` when it did not.
     let flag: String
 }
 
+/// Answer to a listing.
 private struct Listing: Decodable {
+    /// The entries found; absent for an empty folder.
     let entries: [SNDeviceEntry]?
 }
 
+/// Answer to a lookup by path or identifier.
 private struct Found: Decodable {
+    /// The entry found.
     let entriesVO: SNDeviceEntry?
 }
 
+/// Answer to a folder creation.
 private struct Created: Decodable {
+    /// The folder as created.
     let metadata: SNDeviceEntry?
 }
 
+/// Answer to a download or upload link request.
 private struct DeviceLink: Decodable {
+    /// Where to fetch or send the bytes.
     let url: String
+    /// The MD5 the server holds for the content, when it says.
     let contentHash: String?
+    /// The size in bytes, when the server says.
     let size: WireInt64?
 
+    /// Spells `contentHash` as the server's `content_hash`.
     enum CodingKeys: String, CodingKey {
+        /// Keys that read under their own names.
         case url, size
+        /// The server's snake-case spelling of the hash.
         case contentHash = "content_hash"
     }
 }
 
+/// Answer to the start of a sync.
 private struct SyncStarted: Decodable {
+    /// Whether the server already holds data for this device; the sync body receives it as `serverHasData`.
     let synType: WireFlag?
 }

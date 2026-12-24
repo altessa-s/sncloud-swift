@@ -4,11 +4,13 @@
 
 import Foundation
 import RedactLog
-@testable import SNCloud
 import Testing
+
+@testable import SNCloud
 
 // MARK: - Contracts with what is already out there
 
+/// The secret raw values and the case count are fixed, since they are the Keychain account names of stored items.
 @Test("The secrets' names are Keychain accounts, and do not move")
 func pinsTheSecretNames() {
     #expect(SNSecret.accessToken.rawValue == "accessToken")
@@ -17,6 +19,7 @@ func pinsTheSecretNames() {
     #expect(SNSecret.allCases.count == 3)
 }
 
+/// LogCategory.supernote keeps the raw value "supernote".
 @Test("The log category is the one a log stream is filtered by")
 func pinsTheLogCategory() {
     #expect(LogCategory.supernote.rawValue == "supernote")
@@ -24,11 +27,15 @@ func pinsTheLogCategory() {
 
 // MARK: - Hosts
 
+/// The official endpoints resolve to the app and web hosts, the China one to the .cn host, and only the web side of
+/// the official cloud uses XSRF.
 @Test("The official cloud is the apps' host and the web host; only the web one asks for XSRF")
 func knowsWhoWantsXSRF() {
-    #expect(SNEndpoints.official.app("file/2/files/list_folder").absoluteString
-        == "https://viewer.supernote.com/api/file/2/files/list_folder")
-    #expect(SNEndpoints.official.web("file/list/query").absoluteString == "https://cloud.supernote.com/api/file/list/query")
+    #expect(
+        SNEndpoints.official.app("file/2/files/list_folder").absoluteString
+            == "https://viewer.supernote.com/api/file/2/files/list_folder")
+    #expect(
+        SNEndpoints.official.web("file/list/query").absoluteString == "https://cloud.supernote.com/api/file/list/query")
     #expect(SNEndpoints.official.webUsesXSRF)
     #expect(SNEndpoints.officialChina.appHost.host() == "viewer.supernote.com.cn")
     let nas = SNEndpoints.privateCloud(.constant("https://nas.example.com"))
@@ -36,6 +43,8 @@ func knowsWhoWantsXSRF() {
     #expect(nas.appHost == nas.webHost)
 }
 
+/// SNCLOUD_HOST is honoured for HTTPS and loopback HTTP and ignored for other plain HTTP, and SNCLOUD_XSRF=off
+/// turns XSRF off.
 @Test("A host override is taken only where a token may go")
 func guardsTheHostOverride() {
     #expect(SNEndpoints.fromEnvironment([:]) == .official)
@@ -50,6 +59,8 @@ func guardsTheHostOverride() {
 
 // MARK: - Redirects
 
+/// Following a redirect to another origin drops the token, XSRF and Cookie headers and keeps User-Agent; the same
+/// origin keeps them.
 @Test("Credentials do not follow a redirect off their origin")
 func stripsCredentialsOffOrigin() throws {
     var request = URLRequest(url: .constant("https://storage.example.com/obj"))
@@ -70,6 +81,8 @@ func stripsCredentialsOffOrigin() throws {
 
 // MARK: - The wire log
 
+/// Credential headers are tagged secret, credential-bearing login URLs are flagged, and URLs are logged without
+/// their query values.
 @Test("The wire log masks every credential header and never prints a login body")
 func masksTheWire() {
     #expect(SNWireLog.tag(for: "x-access-token") == .secret)
@@ -81,17 +94,22 @@ func masksTheWire() {
     #expect(SNWireLog.tag(for: "channel") == .secret)
     #expect(SNWireLog.tag(for: "Content-Type") == .public)
 
-    #expect(SNWireLog.carriesCredentialBody(.constant("https://cloud.supernote.com/api/official/user/account/login/new")))
+    #expect(
+        SNWireLog.carriesCredentialBody(.constant("https://cloud.supernote.com/api/official/user/account/login/new")))
     #expect(SNWireLog.carriesCredentialBody(.constant("https://cloud.supernote.com/api/official/user/sms/login")))
     #expect(SNWireLog.carriesCredentialBody(.constant("https://viewer.supernote.com/api/user/mail/validcode")))
     #expect(SNWireLog.carriesCredentialBody(.constant("https://viewer.supernote.com/api/user/check/validcode")))
     #expect(!SNWireLog.carriesCredentialBody(.constant("https://cloud.supernote.com/api/file/list/query")))
 
-    #expect(SNWireLog.safe(.constant("https://s3.example.com/obj?X-Amz-Signature=secret&a=b")) == "https://s3.example.com/obj (+2 query items)")
+    #expect(
+        SNWireLog.safe(.constant("https://s3.example.com/obj?X-Amz-Signature=secret&a=b"))
+            == "https://s3.example.com/obj (+2 query items)")
 }
 
 // MARK: - Retry policy
 
+/// Network errors, 5xx and rate limits are retried for reads, only rate limits for changes, and credential or 4xx
+/// errors never.
 @Test("Only the network, a 5xx and an explicit wait are retried")
 func retriesTransientFailures() {
     let policy = SNRetryPolicy.default
@@ -107,6 +125,8 @@ func retriesTransientFailures() {
     #expect(!policy.shouldRetryChange(.transport(code: -1001)))
 }
 
+/// A Retry-After wins over the computed delay up to maxDelay, and without it the delay is the base times the
+/// multiplier per attempt.
 @Test("The server's Retry-After outranks the formula, under the ceiling")
 func honoursRetryAfter() {
     let policy = SNRetryPolicy.default
@@ -116,11 +136,14 @@ func honoursRetryAfter() {
     #expect(abs(policy.delay(beforeAttempt: 3, retryAfter: nil, random: { _ in 0 }).snSeconds - 0.9) < 1e-9)
 }
 
+/// A Retry-After of zero gives a zero delay.
 @Test("Retry-After zero schedules an immediate retry")
 func retryAfterZero() {
     #expect(SNRetryPolicy.default.delay(beforeAttempt: 2, retryAfter: 0) == .zero)
 }
 
+/// Extreme attempts, negative or zero bases and a huge jitter produce delays that are never negative or above
+/// maxDelay.
 @Test("Retry arithmetic accepts boundary attempts and cannot form an invalid jitter range")
 func retryParameterBounds() {
     let policy = SNRetryPolicy(baseDelay: .seconds(2), jitter: -1)

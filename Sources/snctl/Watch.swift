@@ -20,6 +20,7 @@ enum Watch {
                 for try await change in feed.changes() {
                     print(describe(change))
                 }
+
                 // Ended by the server or the network, not by the timer.
                 if !Task.isCancelled { Terminal.note("the connection ended") }
             }
@@ -31,6 +32,7 @@ enum Watch {
         }
     }
 
+    /// One or more lines describing a change the service announced, each starting with its kind.
     static func describe(_ change: SNChange) -> String {
         switch change {
         case .connected:
@@ -38,13 +40,17 @@ enum Watch {
         case .files(let files):
             return files.map { file in
                 let id = file.id.map(String.init(describing:)) ?? "-"
-                return "file   \(file.kind) \(file.isFolder ? "folder " : "")\(id) \(file.newName ?? file.name ?? "") \(file.newPath ?? file.path ?? "")"
+                return
+                    "file   \(file.kind) \(file.isFolder ? "folder " : "")\(id) \(file.newName ?? file.name ?? "") \(file.newPath ?? file.path ?? "")"
             }.joined(separator: "\n")
         case .tasks(let tasks):
-            return tasks.map { "to-do  \($0.kind) list \($0.listID ?? "-") task \($0.taskID ?? "-")" }.joined(separator: "\n")
+            return tasks.map { "to-do  \($0.kind) list \($0.listID ?? "-") task \($0.taskID ?? "-")" }.joined(
+                separator: "\n")
         case .digests(let digests):
-            return digests.map { "digest \($0.kind) item \($0.item.rawValue) id \($0.id.map(String.init(describing:)) ?? "-")" }
-                .joined(separator: "\n")
+            return digests.map {
+                "digest \($0.kind) item \($0.item.rawValue) id \($0.id.map(String.init(describing:)) ?? "-")"
+            }
+            .joined(separator: "\n")
         }
     }
 }

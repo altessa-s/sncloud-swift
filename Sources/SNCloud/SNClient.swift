@@ -17,14 +17,19 @@ import Foundation
 /// the other — the one the tablets sync through, by path, with the whole tree in
 /// one answer. Both run on the same session and the same token.
 public actor SNClient {
+    /// The session that holds the token and the login this client calls under.
     let session: SNSession
+    /// The shared channel that sends the calls and keeps the browser state.
     let channel: SNChannel
 
+    /// Creates a client that calls the web API under `session` and shares its channel.
     public init(session: SNSession) {
         self.session = session
         self.channel = session.channel
     }
 
+    /// Calls the web host under the session's token and decodes the payload.
+    /// /// `generation` ties the call to one login; `changes` marks it as one that alters the account.
     func authorized<Payload: Decodable & Sendable>(
         _ path: String,
         body: some Encodable & Sendable,
@@ -34,15 +39,19 @@ public actor SNClient {
         as payload: Payload.Type = Payload.self
     ) async throws -> Payload {
         try await channel.call(
-            path, on: .web, body: body, by: session, changes: changes, timeout: timeout, generation: generation, as: Payload.self
+            path, on: .web, body: body, by: session, changes: changes, timeout: timeout, generation: generation,
+            as: Payload.self
         )
     }
 
-    func authorized(_ path: String, body: some Encodable & Sendable, changes: Bool, generation: Int? = nil) async throws {
+    /// Calls the web host like `authorized(_:body:changes:timeout:generation:as:)` and ignores the payload.
+    func authorized(_ path: String, body: some Encodable & Sendable, changes: Bool, generation: Int? = nil) async throws
+    {
         _ = try await authorized(path, body: body, changes: changes, generation: generation, as: SNChannel.Nothing.self)
     }
 }
 
+/// Calls that carry the session's access token.
 extension SNChannel {
     /// One call with the session's access token on it.
     ///
@@ -73,6 +82,7 @@ extension SNChannel {
         let epoch = await browser.epoch
         let token = try await session.accessToken(forGeneration: generation)
         let headers = api == .app ? try await session.appHeaders(token: token, channel: withChannel) : [:]
+
         do {
             return try await call(
                 path,
@@ -93,6 +103,7 @@ extension SNChannel {
     }
 }
 
+/// Signing of multipart upload requests.
 extension SNChannel {
     /// The signer of a multipart upload's S3 requests: `file/s3/auth` on the
     /// apps' host, with the token, the app's headers and `channel`, as the
@@ -120,15 +131,23 @@ extension SNChannel {
     }
 }
 
+/// The body of `file/s3/auth`: the S3 request the service is asked to sign.
 private struct S3AuthRequest: Encodable {
+    /// The upload server as `upload/apply` named it, handed back unchanged.
     let fileServer: WireEcho?
+    /// The HTTP method of the request to sign.
     let method: String
+    /// The query parameters of the request to sign.
     let params: [String: String]
+    /// The object key the request addresses, sent as `uri`.
     let uri: String
+    /// The request body to sign, when the request has one.
     let data: String?
 
+    /// The wire keys; `awsHeaders` is always sent empty.
     enum CodingKeys: String, CodingKey { case fileServer, method, params, awsHeaders, uri, data }
 
+    /// Writes the body, with `awsHeaders` as an empty object and optional fields left out when `nil`.
     func encode(to encoder: any Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encodeIfPresent(fileServer, forKey: .fileServer)

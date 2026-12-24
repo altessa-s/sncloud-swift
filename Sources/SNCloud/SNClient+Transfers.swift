@@ -15,6 +15,7 @@ extension SNClient {
     /// server while the request waits, and a long notebook takes minutes.
     static let conversionTimeout: TimeInterval = 300
 
+    /// The transfer helper that moves bytes over this client's channel.
     var transfers: Transfers { Transfers(channel: channel) }
 
     // MARK: - Down
@@ -37,9 +38,12 @@ extension SNClient {
         let link = try await authorized(
             SNPath.downloadURL, body: DownloadRequest(id: id, type: 0), changes: false, as: Link.self
         )
+
         guard let url = URL(string: link.url) else { throw SNError.malformedResponse("download link is not a URL") }
+
         return try await transfers.fetch(
-            url.servedFrom(channel.endpoints.webHost), limit: size ?? Transfers.downloadLimit, md5: link.md5, onProgress: onProgress
+            url.servedFrom(channel.endpoints.webHost), limit: size ?? Transfers.downloadLimit, md5: link.md5,
+            onProgress: onProgress
         )
     }
 
@@ -65,9 +69,12 @@ extension SNClient {
             timeout: Self.conversionTimeout,
             as: Link.self
         )
+
         guard let url = URL(string: link.url) else { throw SNError.malformedResponse("PDF link is not a URL") }
+
         return try await transfers.fetch(
-            url.servedFrom(channel.endpoints.webHost), limit: Transfers.downloadLimit, md5: link.md5, onProgress: onProgress
+            url.servedFrom(channel.endpoints.webHost), limit: Transfers.downloadLimit, md5: link.md5,
+            onProgress: onProgress
         )
     }
 
@@ -87,14 +94,21 @@ extension SNClient {
         onProgress: @escaping TransferProgress = { _, _ in }
     ) async throws -> [URL] {
         let pages = try await convertedPages(of: id).sorted { ($0.pageNo ?? 0) < ($1.pageNo ?? 0) }
+
         // A note has a page at least; an answer with none is not an export.
         guard !pages.isEmpty else { throw SNError.malformedResponse("note/to/png named no pages") }
+
         var files: [URL] = []
+
         do {
             let share: Int64 = 1_000
             let whole = share * Int64(pages.count)
+
             for (index, page) in pages.enumerated() {
-                guard let url = URL(string: page.url ?? "") else { throw SNError.malformedResponse("PNG link is not a URL") }
+                guard let url = URL(string: page.url ?? "") else {
+                    throw SNError.malformedResponse("PNG link is not a URL")
+                }
+
                 let served = url.servedFrom(channel.endpoints.webHost)
                 let file = try await transfers.fetch(served, limit: Transfers.downloadLimit, md5: nil) { done, total in
                     let within = total > 0 ? min(done, total) * share / total : 0
@@ -105,8 +119,10 @@ extension SNClient {
             }
         } catch {
             for file in files { try? FileManager.default.removeItem(at: file) }
+
             throw error
         }
+
         return files
     }
 
@@ -123,13 +139,17 @@ extension SNClient {
         let started = ContinuousClock.now
         let generation = await session.loginGeneration()
         var waited: Duration = .zero
+
         while true {
             do {
                 return try await authorized(
                     SNPath.noteToPNG, body: IDRequest(id: id), changes: false, timeout: Self.conversionTimeout,
                     generation: generation, as: PNGAnswer.self
                 ).pngPageVOList ?? []
-            } catch SNError.rejected(code: "E0316", message: _) where waited < limit && ContinuousClock.now - started < limit {
+            } catch SNError.rejected(code: "E0316", message: _)
+
+                where waited < limit && ContinuousClock.now - started < limit
+            {
                 try await channel.sleeper.sleep(for: Self.conversionPoll)
                 waited += Self.conversionPoll
             }
@@ -139,8 +159,11 @@ extension SNClient {
     /// The eight bytes every PNG begins with.
     static func checkPNG(_ file: URL) throws {
         let handle = try FileHandle(forReadingFrom: file)
+
         defer { try? handle.close() }
+
         let head = try handle.read(upToCount: 8) ?? Data()
+
         guard head == Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) else {
             throw SNError.malformedResponse("a page is not a PNG: \(SNError.shape(of: head))")
         }
@@ -173,8 +196,10 @@ extension SNClient {
             as: UploadSlot.self
         )
         let signer = channel.s3Signer(session: session, fileServer: slot.fileServer, generation: login)
-        let server = FormServer(host: channel.endpoints.webHost, token: try await session.accessToken(forGeneration: login))
-        let innerName = try await transfers.send(original, to: slot, signer: signer, server: server, onProgress: onProgress)
+        let server = FormServer(
+            host: channel.endpoints.webHost, token: try await session.accessToken(forGeneration: login))
+        let innerName = try await transfers.send(
+            original, to: slot, signer: signer, server: server, onProgress: onProgress)
         try await authorized(
             SNPath.uploadFinish,
             body: FinishRequest(
@@ -194,50 +219,79 @@ extension SNClient {
     /// The same, for bytes in hand.
     public func upload(_ data: Data, named name: String, to folder: SNFileID = .root) async throws {
         let file = try ScratchFile.write(data)
+
         defer { try? FileManager.default.removeItem(at: file) }
+
         try await upload(contentsOf: file, named: name, to: folder)
     }
 }
 
 // MARK: - Wire shapes
 
+/// The body of `file/download/url`.
 private struct DownloadRequest: Encodable {
+    /// The file to download.
     let id: SNFileID
+    /// Always `0`, the value the web page sends.
     let type: Int
 }
 
+/// The body of `note/to/pdf`.
 private struct ConversionRequest: Encodable {
+    /// The note to convert.
     let id: SNFileID
+    /// The pages to include; empty for every page.
     let pageNoList: [Int]
+    /// Always `0`, the value the web page sends.
     let type: Int
 }
 
+/// The signed storage URL the service answers a download or a PDF request with.
 private struct Link: Decodable {
+    /// The signed URL to fetch the bytes from.
     let url: String
+    /// The content's MD5, when the service gives one, checked after the download.
     let md5: String?
 }
 
+/// The service's answer to `note/to/png`.
 private struct PNGAnswer: Decodable {
+    /// The converted pages, absent when none were returned.
     let pngPageVOList: [PNGPage]?
 }
 
+/// One converted page.
 private struct PNGPage: Decodable {
+    /// The page's position in the note, used to put the images in order.
     let pageNo: Int?
+    /// The signed URL of the page's PNG.
     let url: String?
 }
 
+/// The body of `upload/apply`, asking where to put a file's bytes.
 private struct ApplyRequest: Encodable {
+    /// The folder the file is going into.
     let directoryId: SNFileID
+    /// The name the file will have there.
     let fileName: String
+    /// The MD5 of the content.
     let md5: String
+    /// The size of the content in bytes.
     let size: Int64
 }
 
+/// The body of `upload/finish`, which tells the service the bytes are in place.
 private struct FinishRequest: Encodable {
+    /// The folder the file is going into.
     let directoryId: SNFileID
+    /// The name the file will have there.
     let fileName: String
+    /// The size of the content in bytes.
     let fileSize: Int64
+    /// The MD5 of the content.
     let md5: String
+    /// The storage name `Transfers.send` returned for the uploaded bytes.
     let innerName: String
+    /// Always `"2"`, the value the web page sends.
     let type: String
 }

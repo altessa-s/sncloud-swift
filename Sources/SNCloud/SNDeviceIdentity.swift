@@ -23,6 +23,7 @@ public struct SNDeviceIdentity: Sendable, Equatable {
     /// The UUID, lowercase, as the official client stores it.
     public let clientID: String
 
+    /// Creates an identity; `clientID` is lowercased and the platform defaults to the running system's.
     public init(platform: String = SNDeviceIdentity.currentPlatform, clientID: String) {
         self.platform = platform
         self.clientID = clientID.lowercased()
@@ -54,11 +55,11 @@ public struct SNDeviceIdentity: Sendable, Equatable {
     /// `Platform.operatingSystem.toUpperCase()` would have it.
     public static var currentPlatform: String {
         #if os(macOS)
-        "MACOS"
+            "MACOS"
         #elseif os(iOS)
-        "IOS"
+            "IOS"
         #else
-        "UNKNOWN"
+            "UNKNOWN"
         #endif
     }
 }

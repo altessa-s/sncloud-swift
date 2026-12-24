@@ -6,12 +6,16 @@ import Foundation
 
 /// The wait between attempts. A separate type so that tests do not really sleep.
 public protocol SNSleeping: Sendable {
+    /// Pauses for `duration`, throwing if the task is cancelled first.
     func sleep(for duration: Duration) async throws
 }
 
+/// The sleeper that really waits, using `Task.sleep`.
 public struct SNSystemSleeper: SNSleeping {
+    /// Creates the sleeper.
     public init() {}
 
+    /// Waits `duration` and throws `CancellationError` if cancelled.
     public func sleep(for duration: Duration) async throws {
         try await Task.sleep(for: duration)
     }
@@ -32,6 +36,7 @@ public struct SNRetryPolicy: Sendable {
     /// that several requests failed by one hiccup do not come back in step.
     public var jitter: Double
 
+    /// Creates a policy; the defaults are three attempts, 300 ms growing threefold, capped at 20 s, with 20% jitter.
     public init(
         maxAttempts: Int = 3,
         baseDelay: Duration = .milliseconds(300),
@@ -46,6 +51,7 @@ public struct SNRetryPolicy: Sendable {
         self.jitter = jitter
     }
 
+    /// The policy a client uses unless the host supplies another.
     public static let `default` = SNRetryPolicy()
 
     /// Whether `error` may go through on a second try of a request that is
@@ -61,9 +67,9 @@ public struct SNRetryPolicy: Sendable {
         case .http(let status, _):
             (500...599).contains(status)
         case .notLoggedIn, .sessionExpired, .invalidCredentials, .accountLocked,
-             .verificationRequired, .invalidVerificationCode, .noVerificationPending,
-             .alreadyExists, .notFound, .syncLocked, .rejected, .malformedResponse,
-             .checksumMismatch, .oversizedResponse:
+            .verificationRequired, .invalidVerificationCode, .noVerificationPending,
+            .alreadyExists, .notFound, .syncLocked, .rejected, .malformedResponse,
+            .checksumMismatch, .oversizedResponse:
             false
         }
     }
@@ -78,40 +84,53 @@ public struct SNRetryPolicy: Sendable {
     /// was not acted on.
     public func shouldRetryChange(_ error: SNError) -> Bool {
         if case .rateLimited = error { return true }
+
         return false
     }
 
     /// The delay before attempt number `attempt` (numbered from 1). The
     /// server's `Retry-After` outranks the formula and gets no jitter, but is
-    /// held under the ceiling too.
+    /// held under the ceiling too. The arithmetic is the same as
+    /// `RetryPolicy.delay` in RMCloud, and should stay so.
     public func delay(
         beforeAttempt attempt: Int,
         retryAfter: TimeInterval?,
         random: (ClosedRange<Double>) -> Double = { .random(in: $0) }
     ) -> Duration {
         // Clamped as numbers, before any becomes a `Duration`: the header is
-        // the server's to write, and `.seconds(_:)` traps on an infinite or
-        // enormous value instead of saturating.
+        // the server's to write, and `.seconds(_:)` traps on an infinite, NaN
+        // or enormous value instead of saturating. A negative or NaN
+        // multiplier or jitter counts as zero for the same reason: a policy is
+        // the caller's to build, and nothing it holds may make a delay
+        // negative or unrepresentable.
         guard maxDelay > .zero else { return .zero }
+
         let ceiling = maxDelay.snSeconds
         func bounded(_ seconds: Double) -> Duration {
             seconds >= ceiling ? maxDelay : .seconds(max(0, seconds))
         }
-        if let retryAfter, retryAfter.isFinite, retryAfter >= 0 {
+
+        // An explicit zero is the server saying "now", and is honoured; only
+        // a missing, unreadable or negative value leaves it to the formula.
+        if let retryAfter, retryAfter >= 0 {
             return bounded(retryAfter)
         }
 
         guard baseDelay > .zero else { return .zero }
+
         let exponent = max(2, attempt) - 2
-        let seconds = max(0, min(baseDelay.snSeconds * pow(multiplier, Double(exponent)), ceiling))
-        let spread = seconds * jitter
-        // Random sampling requires a finite, nonnegative width even for a caller-supplied policy.
-        guard spread >= 0, (spread * 2).isFinite else { return bounded(seconds) }
+        let seconds = max(0, min(baseDelay.snSeconds * pow(max(0, multiplier), Double(exponent)), ceiling))
+        let spread = seconds * max(0, jitter)
+
+        // Random sampling requires a finite width even for a caller-supplied policy.
+        guard (spread * 2).isFinite else { return bounded(seconds) }
+
         let delay = seconds + random(-spread...spread)
         return delay.isFinite ? bounded(delay) : maxDelay
     }
 }
 
+/// Duration arithmetic for the retry delays.
 extension Duration {
     /// Seconds as a number, for delay arithmetic. Internal and prefixed: `RMCloud`
     /// publishes `seconds` on the same type, and two public extensions of one
@@ -134,13 +153,16 @@ func withRetry<T>(
     operation: () async throws -> T
 ) async throws -> T {
     var attempt = 1
+
     while true {
         do {
             return try await operation()
         } catch let error as SNError {
             guard attempt < policy.maxAttempts, retrying(error) else { throw error }
+
             var retryAfter: TimeInterval?
             if case .rateLimited(let interval) = error { retryAfter = interval }
+
             attempt += 1
             try await sleeper.sleep(for: policy.delay(beforeAttempt: attempt, retryAfter: retryAfter))
         }

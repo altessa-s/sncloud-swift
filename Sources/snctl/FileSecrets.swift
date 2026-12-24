@@ -24,11 +24,16 @@ import Synchronization
 /// from it — to whatever host was named next. The official cloud keeps
 /// `secrets.json`; any other server gets `secrets-<host>[-<port>].json`.
 final class FileSecrets: SNSecretStoring {
+    /// The secrets file for the server.
     let file: URL
+    /// Serialises reads and writes of the file.
     private let lock = Mutex(())
 
+    /// Creates the store, making its directory `0700` if needed. The directory is `home`, `$SNCTL_HOME` or
+    /// `~/.config/snctl`.
     init(for endpoints: SNEndpoints, home given: URL? = nil) throws {
-        let home = given
+        let home =
+            given
             ?? ProcessInfo.processInfo.environment["SNCTL_HOME"].map { URL(fileURLWithPath: $0) }
             ?? FileManager.default.homeDirectoryForCurrentUser.appending(path: ".config/snctl")
         try FileManager.default.createDirectory(
@@ -43,6 +48,7 @@ final class FileSecrets: SNSecretStoring {
     /// `nas-8080`, or `http://nas` and `https://nas`, never share a token.
     static func fileName(for endpoints: SNEndpoints) -> String {
         guard endpoints != .official else { return "secrets.json" }
+
         let url = endpoints.appHost
         let scheme = url.scheme?.lowercased() ?? ""
         let host = url.host()?.lowercased() ?? ""
@@ -53,10 +59,12 @@ final class FileSecrets: SNSecretStoring {
         return "secrets-\(readable.isEmpty ? "server" : readable)-\(hash).json"
     }
 
+    /// Reads one secret, or `nil` when it is not stored.
     func secret(_ which: SNSecret) throws -> String? {
         try lock.withLock { _ in try read()[which.rawValue] }
     }
 
+    /// Stores a secret, replacing any earlier value.
     func keep(_ value: String, as which: SNSecret) throws {
         try lock.withLock { _ in
             var all = try read()
@@ -65,6 +73,7 @@ final class FileSecrets: SNSecretStoring {
         }
     }
 
+    /// Removes a secret from the file.
     func discard(_ which: SNSecret) throws {
         try lock.withLock { _ in
             var all = try read()
@@ -73,8 +82,10 @@ final class FileSecrets: SNSecretStoring {
         }
     }
 
+    /// Reads the whole file, or an empty dictionary when it does not exist yet.
     private func read() throws -> [String: String] {
         guard FileManager.default.fileExists(atPath: file.path) else { return [:] }
+
         return try JSONDecoder().decode([String: String].self, from: Data(contentsOf: file))
     }
 
@@ -87,8 +98,11 @@ final class FileSecrets: SNSecretStoring {
         let data = try JSONEncoder().encode(all)
         let temporary = file.deletingLastPathComponent().appending(path: ".secrets-\(UUID().uuidString).json")
         let descriptor = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+
         guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+
         let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+
         do {
             try handle.write(contentsOf: data)
             try handle.synchronize()
@@ -98,6 +112,7 @@ final class FileSecrets: SNSecretStoring {
             unlink(temporary.path)
             throw error
         }
+
         guard rename(temporary.path, file.path) == 0 else {
             let code = POSIXErrorCode(rawValue: errno) ?? .EIO
             unlink(temporary.path)

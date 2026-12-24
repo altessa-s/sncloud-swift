@@ -10,18 +10,17 @@ alongside [rmcloud-swift](https://github.com/altessa-s/rmcloud-swift).
 | | |
 |---|---|
 | [`docs/API.md`](docs/API.md) | The protocol as it is understood: the hosts, the XSRF handshake, the envelope and its error codes, the login and its digest, the emailed-code flow, the file calls, the two upload protocols, the recycle bin and PNG export, the to-do and digest APIs, the socket.io change feed. |
-| [`docs/architecture.md`](docs/architecture.md) | How the code is shaped: the three layers (clients, `SNChannel`, `Transfers`), the two waists everything crosses through, and the two counters — the channel's browser epoch and the session's login generation — that guard one session's life. |
+| [`docs/architecture.md`](docs/architecture.md) | The three layers (clients, `SNChannel`, `Transfers`), the two waists everything crosses, and the two counters (the channel's browser epoch and the session's login generation) that guard one session's life. |
 
 ## What it depends on
 
-[`RedactLog`](https://github.com/altessa-s/redactlog-swift), for the lines it writes, pinned to a release tag (`exact: "0.10.2"`) — the same one
+[`RedactLog`](https://github.com/altessa-s/redactlog-swift), for the lines it writes, pinned to a release tag (`exact: "0.10.3"`) — the same one
 `rmcloud-swift` pins. Nothing else.
 
 - **The secrets arrive through a port.** `SNSecretStoring` asks for `accessToken`, `account` and `clientID` by name — the last is the installation's
   UUID, kept across logouts so the account sees one device. The raw values are Keychain account names and do not move.
-- **The password is not a secret this package keeps.** It is digested with a one-time salt and forgotten in the same call. The service has no
-  refresh, so a session it ends — after thirty days on the official cloud — takes the password again. The alternative was holding the password,
-  and that is not a trade to make on a host's behalf.
+- **The password is not kept.** It is digested with a one-time salt and forgotten in the same call. The service has no
+  refresh, so a session it ends (after thirty days on the official cloud) takes the password again.
 - **Progress is a closure.** `TransferProgress` is the same typealias `RMCloud` declares, so the two are one type.
 - **Diagnostics go to whatever the host installed.** `Log.supernote` on `RedactLog`.
 
@@ -44,7 +43,7 @@ Device, task and digest requests send the installation's channel identity, so th
 notifications on that installation's feed. Web requests can produce a notification on the same feed.
 
 **The web host wants a browser.** Every call to `cloud.supernote.com` carries an XSRF token from `GET /api/csrf` and the cookie it pairs with;
-the apps' host gets neither, as from the official app. The jar is this package's, not `HTTPCookieStorage.shared`: a logout empties it and a test
+the apps' host gets neither. The jar is this package's, not `HTTPCookieStorage.shared`: a logout empties it and a test
 can read it. A 403 is met with a fresh token, once.
 
 **To-dos and digests are REST.** `SNTaskClient` and `SNDigestClient` speak to the apps' host as the official app does, but these
@@ -58,7 +57,7 @@ arrive with HTTP 200. `SNError` reads the code; one it does not know is carried 
 **An ended session is final.** `E0712`, `E0085` or a 401 drops the token that went out — that one, not whatever is in the store by then — and
 surfaces as `.sessionExpired`, the host's cue to ask for the password.
 
-**Breaking login behavior:** Starting a nonempty `logIn` attempt clears the preceding token and browser cookies. A wrong password,
+**Login clears the previous session.** Starting a nonempty `logIn` attempt clears the preceding token and browser cookies. A wrong password,
 network failure, or pending verification leaves the previous account logged out. If deleting the stored token fails, the attempt throws
 after clearing the cookies; the store may still contain the previous token. Account metadata remains available as a login hint.
 
@@ -66,7 +65,7 @@ after clearing the cookies; the store may still contain the previous token. Acco
 second time; only a 429, which says nothing was done, is waited out.
 
 **Downloads are checked.** The bytes come from a signed storage URL with no token on it, held to the size the listing declared, and compared with
-the MD5 the service declared before anybody sees them — an expired signature has been seen to answer 200 with an XML error document.
+the MD5 the service declared before anybody sees them; an expired signature can answer 200 with an XML error document.
 
 **Uploads.** On S3, files up to 8 MiB use one signed PUT. Larger files use multipart upload with a service-issued
 signature for each operation. Private Cloud accepts a multipart form and can provide a part URL for larger files.
@@ -172,12 +171,12 @@ let session = SNSession(endpoints: .privateCloud(URL(string: "http://nas.local:8
 
 ## Not here yet
 
-- The to-do API's delta sync. Before service image 26.10.09 the server's filter for it was not limited to the account asking, and
-  its rows carry nothing to sort another account's from one's own. That is fixed in 26.10.09, but a client cannot tell which server it is talking to, and a delta still never shows a deletion — so the listing
+- The to-do API's delta sync. Before service image 26.10.09 the server's filter was not limited to the account asking, and
+  its rows carry nothing to tell another account's from one's own. A client cannot tell which server it is talking to, and a delta never shows a deletion, so the listing
   stays whole.
 - Uploads to Aliyun OSS (the China region's storage; currently unsupported), and resuming a
   multipart upload after a break.
-- SMS verification. The email verification flow is implemented but has not been confirmed end to end.
+- SMS verification. The email verification flow is implemented but not confirmed end to end.
 
 ## Building the framework
 

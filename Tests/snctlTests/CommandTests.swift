@@ -4,12 +4,16 @@
 
 import Foundation
 import SNCloud
-@testable import snctl
 import Testing
 
+@testable import snctl
+
+/// Transport that records the path of every request and answers each with a successful entry lookup.
 private actor CommandTransport: SNTransporting {
+    /// URL paths of the requests received, in order.
     private(set) var paths: [String] = []
 
+    /// Records the request path and returns a fixed success body.
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         let url = try #require(request.url)
         paths.append(url.path)
@@ -19,12 +23,17 @@ private actor CommandTransport: SNTransporting {
     }
 }
 
+/// Secret store that returns a fixed token for every secret and ignores writes and discards.
 private struct CommandSecrets: SNSecretStoring {
+    /// Returns the fixed token for any secret.
     func secret(_ which: SNSecret) throws -> String? { "synthetic" }
+    /// Ignores the write.
     func keep(_ value: String, as which: SNSecret) throws {}
+    /// Ignores the discard.
     func discard(_ which: SNSecret) throws {}
 }
 
+/// Pins that PNG export with an unusable output name fails after the single path lookup and creates no page files.
 @Test("An unusable output name stops PNG export before it creates page files")
 func invalidExportName() async throws {
     let transport = CommandTransport()
@@ -35,6 +44,7 @@ func invalidExportName() async throws {
     #expect(await transport.paths == ["/api/file/3/files/query/by/path_v3"])
 }
 
+/// Pins that a recycle-bin command with a malformed identifier fails with that message before it sends any request.
 @Test("A malformed recycle-bin argument stops the entire command", arguments: ["restore", "purge"])
 func invalidRecycleArgument(_ operation: String) async throws {
     let transport = CommandTransport()

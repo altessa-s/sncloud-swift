@@ -12,11 +12,13 @@ import RedactLog
 ///
 /// The raw value is a contract with whoever reads a log:
 /// `log stream --predicate 'category == "supernote"'`.
-public extension LogCategory {
-    static let supernote = LogCategory(rawValue: "supernote")
+extension LogCategory {
+    /// The category every log line of this package carries.
+    public static let supernote = LogCategory(rawValue: "supernote")
 }
 
 /// Sugar: every line in this package reads `Log.supernote.debug(…)`.
-public extension Log {
-    static var supernote: LogChannel { logger(.supernote) }
+extension Log {
+    /// The channel for `LogCategory.supernote`, as in `Log.supernote.info(...)`.
+    public static var supernote: LogChannel { logger(.supernote) }
 }
